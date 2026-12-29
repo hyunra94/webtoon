@@ -146,9 +146,15 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .pg .split { width: 100%; font-size: 13px; }
 .pg.head .split { background: var(--accent); color: var(--accent-ink); font-weight: 600; opacity: 1; }
 @media (max-width: 479px) { .rtop button { padding: 0 8px; font-size: 13px; } }
-.cnt { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cnt { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .pg.tap { position: relative; padding: 0; }
 .pg.tap img { height: 150px; }
 .pg.tap b { position: absolute; top: 8px; left: 8px; min-width: 32px; height: 32px; padding: 0 6px; border-radius: 16px; border: 2px solid #fff; background: rgba(0,0,0,.35); color: #fff; display: grid; place-items: center; font-size: 15px; }
 .pg.tap.on { border-color: var(--accent); }
 .pg.tap.on b { background: #2D45C9; }
+.cnt .hint { margin-right: auto; }
+.pg { min-width: 0; }
+.pg small { flex: none; min-width: 30px; padding: 0; }
+.pg img.wide { object-fit: contain; object-position: center; }
+.pg img.r1, .pg img.r2, .pg img.r3 { object-fit: contain; object-position: center; background: none; }
+.pg img.r1 { transform: rotate(90deg); } .pg img.r2 { transform: rotate(180deg); } .pg img.r3 { transform: rotate(270deg); }

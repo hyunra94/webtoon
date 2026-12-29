@@ -71,11 +71,33 @@ function draw(bmp, sy, sh, w, h) {
   g.drawImage(bmp, 0, sy, bmp.width, sh, 0, 0, w, h);
   return c;
 }
-async function prepare(file) {
-  let bmp;
-  try { bmp = await createImageBitmap(file); } catch { throw new Error(`'${file.name}' 그림을 열 수 없어요.`); }
+// 시계 방향으로 90도씩 rot 번 돌린 그림
+function rotated(bmp, rot) {
+  const side = rot % 2, w = side ? bmp.height : bmp.width, h = side ? bmp.width : bmp.height, s = Math.min(1, MAX_W / w);
+  const c = document.createElement("canvas");
+  c.width = Math.round(w * s); c.height = Math.max(1, Math.round(h * s));
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingQuality = "high";
+  g.translate(c.width / 2, c.height / 2); g.rotate((rot * Math.PI) / 2);
+  const dw = side ? c.height : c.width, dh = side ? c.width : c.height;
+  g.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+  return c;
+}
+// 올릴 것: 파일, 또는 {file, rot}, 또는 이미 올라간 그림을 돌릴 때 {page, rot}
+async function prepare(source) {
+  const { rot = 0, page } = source;
+  let file = source instanceof File ? source : source.file, bmp;
+  if (!file) {
+    // 화면에 보이던 그림은 다른 방식으로 저장돼 있어서 새로 받아요
+    const res = await fetch(src(page), { cache: "reload" });
+    if (!res.ok) throw new Error("올라가 있는 그림을 불러오지 못했어요.");
+    file = await res.blob();
+  }
+  try { bmp = await createImageBitmap(file); } catch { throw new Error(`'${file.name || "그림"}'을 열 수 없어요.`); }
+  if (rot) { const c = rotated(bmp, rot); bmp.close(); bmp = c; }
   try {
-    if (file.type === "image/gif") return [{ blob: file, w: bmp.width, h: bmp.height }]; // 움직이는 그림은 그대로
+    if (!rot && file.type === "image/gif") return [{ blob: file, w: bmp.width, h: bmp.height }]; // 움직이는 그림은 그대로
     const scale = Math.min(1, MAX_W / bmp.width);
     const W = Math.round(bmp.width * scale), H = Math.max(1, Math.round(bmp.height * scale));
     const n = Math.ceil(H / SLICE_H), out = [];
@@ -85,9 +107,9 @@ async function prepare(file) {
       out.push({ blob, w: W, h: y1 - y0, ...(i ? { c: 1 } : {}) });
     }
     // 줄이거나 나눌 필요가 없고 원래 파일이 더 작으면 원본 그대로
-    if (n === 1 && scale === 1 && file.size <= out[0].blob.size && /^image\/(webp|jpeg|png)$/.test(file.type)) out[0].blob = file;
+    if (!rot && n === 1 && scale === 1 && file.size <= out[0].blob.size && /^image\/(webp|jpeg|png)$/.test(file.type)) out[0].blob = file;
     return out;
-  } finally { bmp.close(); }
+  } finally { bmp.close?.(); }
 }
 async function prepareCover(file) {
   let bmp;
@@ -187,6 +209,34 @@ const pickedOrder = (files) => (touch ? files : files.sort((a, b) => natural(a.n
 const PICK_HINT = touch
   ? "여러 장을 고르면 고른 순서대로 놓여요. 한 장만 골라지면 첫 그림을 길게 눌러 보세요."
   : "여러 장을 한꺼번에 고르면 파일 이름 순서로 놓여요. 여기로 끌어다 놓아도 돼요.";
+// 돌리기: 미리보기만 돌려 두고, 올릴 때 실제로 돌려서 저장해요.
+const canRotate = (it) => !it.pages || it.pages.length === 1; // 이미 나눠 올린 긴 그림은 빼고
+function thumb(it, onknown) {
+  const cls = () => [it.wide && "wide", it.rot && "r" + it.rot].filter(Boolean).join(" ");
+  const img = el("img", { src: it.url || src(it.pages[0]), alt: "", onload: () => {
+    const wide = img.naturalWidth > img.naturalHeight;
+    if (wide !== it.wide) { it.wide = wide; img.className = cls(); onknown(); }
+  } });
+  img.className = cls();
+  return img;
+}
+const rotateBtn = (it, n, paint) => canRotate(it)
+  ? el("button", { type: "button", "aria-label": `${n}번 그림 오른쪽으로 돌리기`, onclick: () => { it.rot = ((it.rot || 0) + 1) % 4; paint(); } }, "돌리기") : null;
+// 가로로 누운 그림을 한꺼번에: 오른쪽으로 → 왼쪽으로 → 원래대로
+function standAll(getItems, paint) {
+  const wides = () => getItems().filter((it) => it.wide && canRotate(it));
+  const b = el("button", { type: "button", class: "btn", hidden: true, onclick: () => {
+    const list = wides(), next = { 0: 1, 1: 3, 3: 0, 2: 1 }[list[0].rot || 0];
+    for (const it of list) it.rot = next;
+    paint();
+  } });
+  b.update = () => {
+    const list = wides(), rot = list[0]?.rot || 0;
+    b.hidden = !list.length;
+    b.textContent = rot === 1 ? "반대로 세우기" : rot === 3 ? "원래대로 눕히기" : `누운 그림 ${list.length}장 세우기`;
+  };
+  return b;
+}
 const coverOf = (w) => w.cover || w.episodes[0]?.pages[0] || null;
 const coverEl = (w) => { const c = coverOf(w); return c ? el("img", { class: "cover", src: src(c), alt: "", loading: "lazy" }) : el("div", { class: "cover none" }, w.title); };
 
@@ -243,7 +293,9 @@ function editEpisode(w, ep) {
   let taps = null;
   const applyTaps = () => { if (taps) items.splice(0, items.length, ...taps, ...items.filter((it) => !taps.includes(it))); taps = null; };
   const orderBtn = el("button", { type: "button", class: "btn", onclick: () => { if (taps) applyTaps(); else taps = []; paint(); } });
+  const standBtn = standAll(() => items, () => paint());
   const paint = () => {
+    standBtn.update(); if (taps) standBtn.hidden = true;
     orderBtn.hidden = items.length < 2;
     orderBtn.textContent = taps ? "순서 정하기 끝" : "눌러서 순서 정하기";
     if (taps) {
@@ -254,12 +306,12 @@ function editEpisode(w, ep) {
           if (n) taps.splice(n - 1, 1); else taps.push(it);
           if (taps.length === items.length) applyTaps();
           paint();
-        } }, el("img", { src: it.url || src(it.pages[0]), alt: "" }), el("b", {}, n ? String(n) : ""));
+        } }, thumb(it, standBtn.update), el("b", {}, n ? String(n) : ""));
       }));
     }
     grid.replaceChildren(...items.map((it, i) => el("div", { class: "pg" },
-      el("img", { src: it.url || src(it.pages[0]), alt: "", loading: "lazy" }),
-      el("small", {}, String(i + 1)),
+      thumb(it, standBtn.update),
+      el("div", {}, el("small", {}, String(i + 1)), rotateBtn(it, i + 1, paint)),
       el("div", {},
         el("button", { type: "button", "aria-label": `${i + 1}번 그림 앞으로`, disabled: i === 0, onclick: () => swap(i, i - 1) }, "←"),
         el("button", { type: "button", "aria-label": `${i + 1}번 그림 빼기`, onclick: () => { if (it.url) URL.revokeObjectURL(it.url); items.splice(i, 1); paint(); } }, "✕"),
@@ -280,7 +332,7 @@ function editEpisode(w, ep) {
   paint();
   const free = () => items.forEach((it) => it.url && URL.revokeObjectURL(it.url));
   openDialog(ep ? "회차 고치기" : "새 회차", [
-    el("label", {}, "회차 제목", title), drop, el("div", { class: "cnt" }, count, orderBtn), grid,
+    el("label", {}, "회차 제목", title), drop, el("div", { class: "cnt" }, count, standBtn, orderBtn), grid,
     el("label", {}, "메모", el("small", {}, "이 화에 쓴 프롬프트나 다음 화에 이어질 내용"), memo),
   ], {
     saveLabel: ep ? "저장" : "올리기",
@@ -288,17 +340,16 @@ function editEpisode(w, ep) {
     async save() {
       if (!items.length) throw new Error("그림을 한 장 이상 골라 주세요.");
       applyTaps();
-      const fresh = items.filter((it) => it.file);
-      const todo = fresh.filter((it) => !it.pages);
+      // 새 그림과 돌린 그림만 올려요. 저장이 끝날 때까지 원래 그림(pages)은 그대로 둬요.
+      const todo = items.filter((it) => it.file || it.rot);
       if (todo.length) await withJob("그림 올리는 중", todo.length, async (tick) => {
-        // 그림별로 묶음을 되찾으려고 한 장씩 표시해 둬요
-        const flat = await uploadAll(todo.map((it) => it.file), tick);
+        const flat = await uploadAll(todo.map((it) => (it.file ? { file: it.file, rot: it.rot } : { page: it.pages[0], rot: it.rot })), tick);
         let i = -1;
-        for (const p of flat) { if (!p.c) todo[++i].pages = []; todo[i].pages.push(p); }
+        for (const p of flat) { if (!p.c) todo[++i].up = []; todo[i].up.push(p); }
       });
-      const pages = items.flatMap((it) => it.pages);
+      const pages = items.flatMap((it) => it.up || it.pages);
       try { await op("ep.save", { work: w.id, ep: { id: ep?.id, title: title.value, memo: memo.value, pages } }); }
-      catch (e) { discard(fresh.flatMap((it) => it.pages.map((p) => p.k))); fresh.forEach((it) => delete it.pages); throw e; }
+      catch (e) { discard(todo.flatMap((it) => it.up.map((p) => p.k))); todo.forEach((it) => delete it.up); throw e; }
       free();
       toast(ep ? "저장했어요." : `${title.value} 올렸어요.`);
     },
@@ -361,18 +412,20 @@ function editMany(w) {
     const out = [], base = Math.floor(Number(start.value)) || 0;
     items.forEach((it, i) => {
       if (it.head || !i) out.push({ title: `${base + out.length}화`, files: [], items: [] });
-      out.at(-1).files.push(it.file); out.at(-1).items.push(it);
+      out.at(-1).files.push({ file: it.file, rot: it.rot }); out.at(-1).items.push(it);
     });
     return out;
   };
-  const swap = (i, j) => { [items[i].file, items[j].file] = [items[j].file, items[i].file]; [items[i].url, items[j].url] = [items[j].url, items[i].url]; paint(); };
+  const swap = (i, j) => { for (const k of ["file", "url", "rot", "wide"]) [items[i][k], items[j][k]] = [items[j][k], items[i][k]]; paint(); };
+  const standBtn = standAll(() => items, () => paint());
   const paint = () => {
     const gs = groups();
+    standBtn.update();
     count.textContent = items.length ? `그림 ${items.length}장 → ${gs.length}개 화 (${gs[0].title}${gs.length > 1 ? ` ~ ${gs.at(-1).title}` : ""})` : "아직 고른 그림이 없어요.";
     let i = -1;
     grid.replaceChildren(...gs.flatMap((g) => g.items.map((it, n) => {
       const at = ++i;
-      return el("div", { class: n ? "pg" : "pg head" }, el("img", { src: it.url, alt: "" }),
+      return el("div", { class: n ? "pg" : "pg head" }, thumb(it, standBtn.update), el("div", {}, rotateBtn(it, at + 1, paint)),
         el("button", { type: "button", class: "split", disabled: at === 0, "aria-pressed": String(!n), onclick: () => { it.head = !!n; paint(); } }, n ? `${g.title} · ${n + 1}` : `${g.title} 시작`),
         el("div", {},
           el("button", { type: "button", "aria-label": `${at + 1}번 그림 앞으로`, disabled: at === 0, onclick: () => swap(at, at - 1) }, "←"),
@@ -391,7 +444,7 @@ function editMany(w) {
   openDialog("여러 화 한꺼번에 올리기", [
     el("div", { class: "drop" }, pickButtons(add), el("p", { class: "hint" }, touch ? PICK_HINT : "올릴 화의 그림을 모두 고르세요. 파일 이름 순서로 놓여요.")),
     el("div", { class: "two" }, el("label", {}, "시작 회차", start), el("label", {}, "한 화에 그림 몇 장", per)),
-    el("p", { class: "hint" }, "화마다 장수가 다르면 그림 아래 회차 이름을 눌러서 새 화가 시작하는 곳을 바꿔요."), count, grid,
+    el("p", { class: "hint" }, "화마다 장수가 다르면 그림 아래 회차 이름을 눌러서 새 화가 시작하는 곳을 바꿔요."), el("div", { class: "cnt" }, count, standBtn), grid,
   ], {
     saveLabel: "모두 올리기",
     onClose: () => items.forEach((it) => URL.revokeObjectURL(it.url)),
@@ -477,23 +530,6 @@ function orderEpisodes(w) {
 }
 
 // ── 화면: 뷰어 ─────────────────────────────────────
-// 가로 보기: 폰의 자동 회전이 꺼져 있어도 돌려요. 설치한 앱에서는 바로, 브라우저에서는 전체 화면으로 바꿔야 돌릴 수 있어요.
-const canTurn = touch && !!screen.orientation?.lock;
-const isWide = () => innerWidth > innerHeight;
-async function turn() {
-  const to = isWide() ? "portrait" : "landscape";
-  try { await screen.orientation.lock(to); }
-  catch {
-    try { await document.documentElement.requestFullscreen(); await screen.orientation.lock(to); }
-    catch { toast("이 브라우저에서는 폰의 자동 회전을 켜고 돌려 주세요."); }
-  }
-}
-function endTurn() {
-  if (!canTurn) return;
-  try { screen.orientation.unlock(); } catch {}
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-}
-
 let leaveReader = null;
 function showReader(w, ep) {
   document.title = `${ep.title} - ${w.title}`;
@@ -511,10 +547,9 @@ function showReader(w, ep) {
     } }, label());
     return b;
   };
-  const turnBtn = canTurn ? el("button", { onclick: turn }, isWide() ? "세로 보기" : "가로 보기") : null;
   const root = el("div", { class: `reader${settings.dark ? " dark" : ""}${settings.gap ? " gap" : ""}` },
     el("div", { class: "rbar rtop" }, el("a", { href: `#/${w.id}`, "aria-label": "작품으로 돌아가기" }, "←"), el("b", {}, ep.title),
-      toggle("gap", () => (settings.gap ? "붙여 보기" : "띄워 보기")), turnBtn, toggle("dark", () => (settings.dark ? "흰 배경" : "검은 배경"))),
+      toggle("gap", () => (settings.gap ? "붙여 보기" : "띄워 보기")), toggle("dark", () => (settings.dark ? "흰 배경" : "검은 배경"))),
     strip,
     el("div", { class: "rend" },
       ep.memo ? el("details", { class: "memo" }, el("summary", {}, "이 화의 메모"), el("div", {}, ep.memo)) : null,
@@ -563,7 +598,6 @@ function showReader(w, ep) {
     if (innerWidth === width) return;
     width = innerWidth;
     goTo(pos); lastY = scrollY;
-    if (turnBtn) turnBtn.textContent = isWide() ? "세로 보기" : "가로 보기";
   };
   const onHide = () => { if (document.hidden) save(true); };
   const onKey = (e) => {
@@ -600,7 +634,6 @@ function route() {
   const [, id, epId] = location.hash.split("/");
   const w = db.works.find((x) => x.id === id), ep = w?.episodes.find((e) => e.id === epId);
   if (w && ep) return showReader(w, ep);
-  endTurn();
   if (w) showWork(w); else showShelf();
 }
 addEventListener("hashchange", () => { for (const d of document.querySelectorAll("dialog")) if (!busy) d.close(); route(); if (!leaveReader) scrollTo(0, 0); });
