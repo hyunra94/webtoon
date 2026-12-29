@@ -145,3 +145,4 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .pg.head { border-color: var(--accent); }
 .pg .split { width: 100%; font-size: 13px; }
 .pg.head .split { background: var(--accent); color: var(--accent-ink); font-weight: 600; opacity: 1; }
+@media (max-width: 479px) { .rtop button { padding: 0 8px; font-size: 13px; } }

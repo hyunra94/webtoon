@@ -457,6 +457,23 @@ function orderEpisodes(w) {
 }
 
 // ── 화면: 뷰어 ─────────────────────────────────────
+// 가로 보기: 폰의 자동 회전이 꺼져 있어도 돌려요. 설치한 앱에서는 바로, 브라우저에서는 전체 화면으로 바꿔야 돌릴 수 있어요.
+const canTurn = touch && !!screen.orientation?.lock;
+const isWide = () => innerWidth > innerHeight;
+async function turn() {
+  const to = isWide() ? "portrait" : "landscape";
+  try { await screen.orientation.lock(to); }
+  catch {
+    try { await document.documentElement.requestFullscreen(); await screen.orientation.lock(to); }
+    catch { toast("이 브라우저에서는 폰의 자동 회전을 켜고 돌려 주세요."); }
+  }
+}
+function endTurn() {
+  if (!canTurn) return;
+  try { screen.orientation.unlock(); } catch {}
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+
 let leaveReader = null;
 function showReader(w, ep) {
   document.title = `${ep.title} - ${w.title}`;
@@ -474,9 +491,10 @@ function showReader(w, ep) {
     } }, label());
     return b;
   };
+  const turnBtn = canTurn ? el("button", { onclick: turn }, isWide() ? "세로 보기" : "가로 보기") : null;
   const root = el("div", { class: `reader${settings.dark ? " dark" : ""}${settings.gap ? " gap" : ""}` },
     el("div", { class: "rbar rtop" }, el("a", { href: `#/${w.id}`, "aria-label": "작품으로 돌아가기" }, "←"), el("b", {}, ep.title),
-      toggle("gap", () => (settings.gap ? "붙여 보기" : "띄워 보기")), toggle("dark", () => (settings.dark ? "흰 배경" : "검은 배경"))),
+      toggle("gap", () => (settings.gap ? "붙여 보기" : "띄워 보기")), turnBtn, toggle("dark", () => (settings.dark ? "흰 배경" : "검은 배경"))),
     strip,
     el("div", { class: "rend" },
       ep.memo ? el("details", { class: "memo" }, el("summary", {}, "이 화의 메모"), el("div", {}, ep.memo)) : null,
@@ -519,6 +537,14 @@ function showReader(w, ep) {
     dirty = true;
     timer ||= setTimeout(() => save(), 4000);
   };
+  // 화면을 돌리면 그림 크기가 바뀌니, 보던 컷으로 다시 맞춰요. (주소창이 접혀 높이만 바뀔 때는 그대로)
+  let width = innerWidth;
+  const onResize = () => {
+    if (innerWidth === width) return;
+    width = innerWidth;
+    goTo(pos); lastY = scrollY;
+    if (turnBtn) turnBtn.textContent = isWide() ? "세로 보기" : "가로 보기";
+  };
   const onHide = () => { if (document.hidden) save(true); };
   const onKey = (e) => {
     if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -533,12 +559,14 @@ function showReader(w, ep) {
   lastY = scrollY;
   onScroll();
   addEventListener("scroll", onScroll, { passive: true });
+  addEventListener("resize", onResize);
   document.addEventListener("visibilitychange", onHide);
   addEventListener("pagehide", onHide);
   document.addEventListener("keydown", onKey);
   leaveReader = () => {
     save(true); alive = false;
     removeEventListener("scroll", onScroll);
+    removeEventListener("resize", onResize);
     document.removeEventListener("visibilitychange", onHide);
     removeEventListener("pagehide", onHide);
     document.removeEventListener("keydown", onKey);
@@ -552,6 +580,7 @@ function route() {
   const [, id, epId] = location.hash.split("/");
   const w = db.works.find((x) => x.id === id), ep = w?.episodes.find((e) => e.id === epId);
   if (w && ep) return showReader(w, ep);
+  endTurn();
   if (w) showWork(w); else showShelf();
 }
 addEventListener("hashchange", () => { for (const d of document.querySelectorAll("dialog")) if (!busy) d.close(); route(); if (!leaveReader) scrollTo(0, 0); });
