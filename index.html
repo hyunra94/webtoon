@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>웹툰 보관함</title>
+<meta name="theme-color" content="#F6F5F0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151513" media="(prefers-color-scheme: dark)">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-title" content="웹툰 보관함">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<form class="login" id="login" hidden>
+  <img src="icons/icon.svg" alt="">
+  <h1>웹툰 보관함</h1>
+  <p>앱 보관함과 같은 비밀번호예요. 이 기기에서는 1년 동안 로그인이 유지돼요.</p>
+  <input type="password" id="pw" autocomplete="current-password" required aria-label="비밀번호">
+  <button class="primary" id="loginBtn">들어가기</button>
+  <div class="err" id="err" role="alert"></div>
+</form>
+<div id="view"></div>
+<div id="job" class="job" hidden role="status"></div>
+<div id="toast" class="toast" hidden role="status"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

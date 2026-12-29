@@ -1,0 +1,517 @@
+// 웹툰 보관함 화면. 그림과 목록은 전부 apk-hub Worker(webtoon.js)에 있고, 여기에는 화면만 있어요.
+const API = location.hostname === "localhost" ? "http://localhost:8787" : "https://apk-hub.hyunra94.workers.dev";
+const TOKEN_KEY = "apkhub_token"; // 앱 보관함과 같은 로그인
+const SET_KEY = "webtoon_reader";
+const FREE_BYTES = 10 * 1024 ** 3;
+const MAX_W = 1600;     // 이보다 넓은 그림은 줄여요
+const SLICE_H = 6000;   // 이보다 긴 그림은 나눠 올리고 뷰어에서 이어 붙여요
+
+const $ = (id) => document.getElementById(id);
+const view = $("view");
+const db = { works: [], progress: {}, sig: "", at: 0 };
+let settings = { dark: false, gap: false };
+try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || "{}")); } catch {}
+
+function el(tag, attrs = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k === "value") n.value = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  n.append(...kids.flat().filter((c) => c != null && c !== false));
+  return n;
+}
+const fmtDate = (iso) => { const d = new Date(iso); return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`; };
+const fmtSize = (b) => (b >= 1024 ** 3 ? (b / 1024 ** 3).toFixed(2) + "GB" : b >= 1048576 ? (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + "MB" : Math.ceil(b / 1024) + "KB");
+const src = (p) => `${API}/w/${p.k}?${db.sig}`;
+const natural = new Intl.Collator("ko", { numeric: true, sensitivity: "base" }).compare;
+let toastTimer;
+function toast(msg) {
+  $("toast").textContent = msg; $("toast").hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => ($("toast").hidden = true), 3500);
+}
+
+// ── 서버 ──────────────────────────────────────────
+class LoggedOut extends Error {}
+async function api(path, opts = {}) {
+  const res = await fetch(API + path, { cache: "no-store", ...opts, headers: { Authorization: "Bearer " + localStorage.getItem(TOKEN_KEY), ...opts.headers } });
+  if (res.status === 401) { localStorage.removeItem(TOKEN_KEY); showLogin("다시 로그인해 주세요."); throw new LoggedOut("로그인이 필요해요."); }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(body.error || "서버에 연결하지 못했어요."), { status: res.status });
+  return body;
+}
+const post = (path, body, extra) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...extra });
+async function op(name, args) {
+  const r = await post("/api/webtoon/op", { op: name, ...args });
+  db.works = r.works;
+  return r.id;
+}
+async function refresh() {
+  Object.assign(db, await api("/api/webtoon"), { at: Date.now() });
+}
+
+// ── 그림 준비 + 올리기 ─────────────────────────────
+const isImage = (f) => /^image\/(webp|jpeg|png|gif|avif|bmp)$/.test(f.type) || (!f.type && /\.(webp|jpe?g|png|gif)$/i.test(f.name));
+const toBlob = (c, type, q) => new Promise((r) => c.toBlob(r, type, q));
+async function encode(canvas) {
+  let b = await toBlob(canvas, "image/webp", 0.9);
+  if (!b || b.type !== "image/webp") b = await toBlob(canvas, "image/jpeg", 0.92); // 아이폰 사파리는 webp 저장을 못 해요
+  if (!b) throw new Error("그림을 바꾸지 못했어요.");
+  return b;
+}
+function draw(bmp, sy, sh, w, h) {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); // 투명한 곳은 흰색으로
+  g.imageSmoothingQuality = "high";
+  g.drawImage(bmp, 0, sy, bmp.width, sh, 0, 0, w, h);
+  return c;
+}
+async function prepare(file) {
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { throw new Error(`'${file.name}' 그림을 열 수 없어요.`); }
+  try {
+    if (file.type === "image/gif") return [{ blob: file, w: bmp.width, h: bmp.height }]; // 움직이는 그림은 그대로
+    const scale = Math.min(1, MAX_W / bmp.width);
+    const W = Math.round(bmp.width * scale), H = Math.max(1, Math.round(bmp.height * scale));
+    const n = Math.ceil(H / SLICE_H), out = [];
+    for (let i = 0; i < n; i++) {
+      const y0 = Math.round((H * i) / n), y1 = Math.round((H * (i + 1)) / n);
+      const blob = await encode(draw(bmp, y0 / scale, (y1 - y0) / scale, W, y1 - y0));
+      out.push({ blob, w: W, h: y1 - y0, ...(i ? { c: 1 } : {}) });
+    }
+    // 줄이거나 나눌 필요가 없고 원래 파일이 더 작으면 원본 그대로
+    if (n === 1 && scale === 1 && file.size <= out[0].blob.size && /^image\/(webp|jpeg|png)$/.test(file.type)) out[0].blob = file;
+    return out;
+  } finally { bmp.close(); }
+}
+async function prepareCover(file) {
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { throw new Error("표지 그림을 열 수 없어요."); }
+  const s = Math.min(1, 720 / bmp.width), w = Math.round(bmp.width * s), h = Math.min(Math.round(bmp.height * s), Math.round(w * 2));
+  const blob = await encode(draw(bmp, 0, h / s, w, h));
+  bmp.close();
+  return { blob, w, h };
+}
+async function send(part) {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await api("/api/webtoon/upload", { method: "POST", headers: { "Content-Type": part.blob.type }, body: part.blob });
+      return { k: r.key, w: part.w, h: part.h, size: r.size, ...(part.c ? { c: 1 } : {}) };
+    } catch (e) {
+      if (i >= 2 || e instanceof LoggedOut || (e.status >= 400 && e.status < 500)) throw e;
+      await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+    }
+  }
+}
+const discard = (keys) => { if (keys.length) post("/api/webtoon/discard", { keys }).catch(() => {}); };
+// 파일들을 세 장씩 올리고, 순서대로 이어진 pages 를 돌려줘요. 하나라도 실패하면 올린 것을 치워요.
+async function uploadAll(files, onDone) {
+  const result = new Array(files.length), sent = [];
+  let next = 0, failed = null;
+  const worker = async () => {
+    while (next < files.length && !failed) {
+      const i = next++;
+      try {
+        result[i] = [];
+        for (const part of await prepare(files[i])) {
+          const p = await send(part);
+          sent.push(p.k); result[i].push(p);
+        }
+        onDone();
+      } catch (e) { failed ||= e; }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  if (failed) { discard(sent); throw failed; }
+  return result.flat();
+}
+
+let busy = false;
+addEventListener("beforeunload", (e) => { if (busy) e.preventDefault(); });
+async function withJob(label, total, fn) {
+  busy = true;
+  const bar = el("progress", { max: total }), txt = el("div");
+  let done = 0;
+  const show = (l) => { if (l) label = l; txt.textContent = `${label} · ${done}/${total}장`; bar.value = done; };
+  show();
+  $("job").replaceChildren(txt, bar); $("job").hidden = false;
+  try { return await fn(() => { done++; show(); }, show); }
+  finally { busy = false; $("job").hidden = true; }
+}
+
+// ── 창 ────────────────────────────────────────────
+function openDialog(title, body, { save, saveLabel = "저장", remove, removeLabel, onClose }) {
+  const err = el("div", { class: "err", role: "alert" });
+  const saveBtn = el("button", { class: "primary" }, saveLabel);
+  const lock = (on) => { for (const b of d.querySelectorAll("button, input, textarea, select")) b.disabled = on; };
+  const run = async (fn) => {
+    err.textContent = ""; lock(true);
+    let ok = false;
+    try { ok = (await fn()) !== false; } catch (e) { err.textContent = e.message; }
+    lock(false);
+    if (ok) { d.saved = true; d.close(); route(); }
+  };
+  const d = el("dialog", { "aria-label": title }, el("form", { onsubmit: (e) => { e.preventDefault(); run(save); } },
+    el("h2", {}, title), body, err,
+    el("div", { class: "dfoot" },
+      remove ? el("button", { type: "button", class: "danger", onclick: () => run(remove) }, removeLabel) : el("span", { class: "sp" }),
+      el("button", { type: "button", class: "btn", onclick: () => d.close() }, "취소"), saveBtn)));
+  d.addEventListener("cancel", (e) => { if (busy) e.preventDefault(); });
+  d.addEventListener("close", () => { if (!d.saved) onClose?.(); d.remove(); });
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+const picker = (attrs, onpick) => {
+  const i = el("input", { type: "file", hidden: true, ...attrs, onchange: () => { onpick([...i.files]); i.value = ""; } });
+  return i;
+};
+const coverOf = (w) => w.cover || w.episodes[0]?.pages[0] || null;
+const coverEl = (w) => { const c = coverOf(w); return c ? el("img", { class: "cover", src: src(c), alt: "", loading: "lazy" }) : el("div", { class: "cover none" }, w.title); };
+
+function editWork(w) {
+  const title = el("input", { value: w?.title, maxlength: 100, required: true, autocomplete: "off" });
+  const desc = el("textarea", { value: w?.desc, maxlength: 2000 });
+  const memo = el("textarea", { value: w?.memo, maxlength: 20000 });
+  const status = el("select", {}, el("option", { value: "ongoing" }, "연재 중"), el("option", { value: "done" }, "완결"));
+  status.value = w?.status || "ongoing";
+  let file = null, url = null;
+  const box = el("div"), draft = w || { title: "표지 없음", episodes: [] };
+  box.append(coverEl(draft));
+  const inp = picker({ accept: "image/*" }, ([f]) => {
+    if (!f) return;
+    file = f; if (url) URL.revokeObjectURL(url);
+    box.replaceChildren(el("img", { class: "cover", src: (url = URL.createObjectURL(f)), alt: "" }));
+  });
+  box.style.width = "84px";
+  openDialog(w ? "작품 고치기" : "새 작품", [
+    el("label", {}, "제목", title),
+    el("div", { class: "coverpick" }, box, el("div", {}, el("button", { type: "button", class: "btn", onclick: () => inp.click() }, "표지 고르기"), inp,
+      el("p", { class: "hint" }, "안 고르면 첫 화의 첫 그림을 표지로 써요."))),
+    el("label", {}, "소개", desc),
+    el("label", {}, "제작 메모", el("small", {}, "캐릭터 설정, 자주 쓰는 프롬프트, 쓴 AI 도구 등"), memo),
+    el("label", {}, "상태", status),
+  ], {
+    async save() {
+      const work = { id: w?.id, title: title.value, desc: desc.value, memo: memo.value, status: status.value };
+      let cover;
+      if (file) cover = work.cover = await send(await prepareCover(file));
+      try {
+        const id = await op("work.save", { work });
+        if (!w) location.hash = `#/${id}`;
+      } catch (e) { if (cover) discard([cover.k]); throw e; }
+    },
+    remove: w && (async () => {
+      if (!confirm(`'${w.title}' 작품과 ${w.episodes.length}개 회차의 그림을 모두 지울까요?\n지우면 되돌릴 수 없어요.`)) return false;
+      await op("work.delete", { work: w.id });
+      location.hash = "#/";
+    }),
+    removeLabel: "작품 삭제",
+  });
+}
+
+function editEpisode(w, ep) {
+  // items: 이미 올라간 그림 {page} 또는 새 파일 {file, url}. 이어지는 조각(c)은 앞 그림과 한 묶음으로 다뤄요.
+  const items = [];
+  for (const p of ep?.pages || []) p.c && items.length ? items.at(-1).pages.push(p) : items.push({ pages: [p] });
+  const title = el("input", { value: ep?.title ?? `${w.episodes.length + 1}화`, maxlength: 100, autocomplete: "off" });
+  const memo = el("textarea", { value: ep?.memo, maxlength: 20000 });
+  const grid = el("div", { class: "pages" }), count = el("p", { class: "hint", role: "status" });
+  const swap = (i, j) => { [items[i], items[j]] = [items[j], items[i]]; paint(); };
+  const paint = () => {
+    grid.replaceChildren(...items.map((it, i) => el("div", { class: "pg" },
+      el("img", { src: it.url || src(it.pages[0]), alt: "", loading: "lazy" }),
+      el("small", {}, String(i + 1)),
+      el("div", {},
+        el("button", { type: "button", "aria-label": `${i + 1}번 그림 앞으로`, disabled: i === 0, onclick: () => swap(i, i - 1) }, "←"),
+        el("button", { type: "button", "aria-label": `${i + 1}번 그림 빼기`, onclick: () => { if (it.url) URL.revokeObjectURL(it.url); items.splice(i, 1); paint(); } }, "✕"),
+        el("button", { type: "button", "aria-label": `${i + 1}번 그림 뒤로`, disabled: i === items.length - 1, onclick: () => swap(i, i + 1) }, "→")))));
+    count.textContent = items.length ? `그림 ${items.length}장` : "아직 고른 그림이 없어요.";
+  };
+  const add = (files) => {
+    const ok = files.filter(isImage).sort((a, b) => natural(a.name, b.name));
+    if (ok.length < files.length) toast(`그림이 아닌 파일 ${files.length - ok.length}개는 뺐어요.`);
+    for (const file of ok) items.push({ file, url: URL.createObjectURL(file) });
+    paint();
+  };
+  const inp = picker({ accept: "image/*", multiple: true }, add);
+  const drop = el("div", { class: "drop",
+    ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
+    ondragleave: () => drop.classList.remove("over"),
+    ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); if (!busy) add([...e.dataTransfer.files]); } },
+    el("button", { type: "button", class: "btn", onclick: () => inp.click() }, "그림 고르기"), inp,
+    el("p", { class: "hint" }, "여러 장을 한꺼번에 고르면 파일 이름 순서로 놓여요. PC에서는 여기로 끌어다 놓아도 돼요."));
+  paint();
+  const free = () => items.forEach((it) => it.url && URL.revokeObjectURL(it.url));
+  openDialog(ep ? "회차 고치기" : "새 회차", [
+    el("label", {}, "회차 제목", title), drop, count, grid,
+    el("label", {}, "메모", el("small", {}, "이 화에 쓴 프롬프트나 다음 화에 이어질 내용"), memo),
+  ], {
+    saveLabel: ep ? "저장" : "올리기",
+    onClose: free,
+    async save() {
+      if (!items.length) throw new Error("그림을 한 장 이상 골라 주세요.");
+      const fresh = items.filter((it) => it.file);
+      const todo = fresh.filter((it) => !it.pages);
+      if (todo.length) await withJob("그림 올리는 중", todo.length, async (tick) => {
+        // 그림별로 묶음을 되찾으려고 한 장씩 표시해 둬요
+        const flat = await uploadAll(todo.map((it) => it.file), tick);
+        let i = -1;
+        for (const p of flat) { if (!p.c) todo[++i].pages = []; todo[i].pages.push(p); }
+      });
+      const pages = items.flatMap((it) => it.pages);
+      try { await op("ep.save", { work: w.id, ep: { id: ep?.id, title: title.value, memo: memo.value, pages } }); }
+      catch (e) { discard(fresh.flatMap((it) => it.pages.map((p) => p.k))); fresh.forEach((it) => delete it.pages); throw e; }
+      free();
+      toast(ep ? "저장했어요." : `${title.value} 올렸어요.`);
+    },
+    remove: ep && (async () => {
+      if (!confirm(`'${ep.title}'의 그림을 모두 지울까요?\n지우면 되돌릴 수 없어요.`)) return false;
+      await op("ep.delete", { work: w.id, ep: ep.id });
+    }),
+    removeLabel: "회차 삭제",
+  });
+}
+
+// 폴더째 올리기: 그림이 든 하위 폴더 하나가 한 화. 이미 같은 제목의 화가 있으면 건너뛰어요.
+function pickFolder(w, files) {
+  const groups = new Map();
+  for (const f of files.filter(isImage)) {
+    const dir = f.webkitRelativePath.split("/").slice(0, -1);
+    const key = dir.join("/");
+    if (!groups.has(key)) groups.set(key, { title: dir.at(-1), key, files: [] });
+    groups.get(key).files.push(f);
+  }
+  const have = new Set(w.episodes.map((e) => e.title));
+  const all = [...groups.values()].sort((a, b) => natural(a.key, b.key));
+  const list = all.filter((g) => !have.has(g.title));
+  if (!all.length) return toast("이 폴더에는 그림이 없어요.");
+  if (!list.length) return toast("이 폴더의 화는 이미 다 올라가 있어요.");
+  for (const g of list) g.files.sort((a, b) => natural(a.name, b.name));
+  const total = list.reduce((n, g) => n + g.files.length, 0);
+  openDialog("폴더로 올리기", [
+    el("p", {}, `${list.length}개 화, 그림 ${total}장을 올려요. 폴더 이름이 회차 제목이 돼요.`),
+    all.length > list.length ? el("p", { class: "hint" }, `제목이 같은 ${all.length - list.length}개 화는 이미 있어서 건너뛰어요.`) : null,
+    el("ul", { class: "eps" }, list.map((g) => el("li", {}, el("a", {}, el("div", {}, el("b", {}, g.title), el("span", {}, `${g.files.length}장`)))))),
+  ].filter(Boolean), {
+    saveLabel: "모두 올리기",
+    save: () => withJob("올리는 중", total, async (tick, show) => {
+      while (list.length) {
+        const g = list[0];
+        show(`${g.title} 올리는 중`);
+        const pages = await uploadAll(g.files, tick);
+        try { await op("ep.save", { work: w.id, ep: { title: g.title, pages } }); }
+        catch (e) { discard(pages.map((p) => p.k)); throw e; }
+        list.shift(); // 중간에 끊겨도 다시 누르면 남은 화부터
+      }
+      toast("모두 올렸어요.");
+    }),
+  });
+}
+
+// ── 화면: 책장 ─────────────────────────────────────
+function lastRead(w) {
+  const p = db.progress[w.id], i = p ? w.episodes.findIndex((e) => e.id === p.ep) : -1;
+  if (i < 0) return null;
+  // 다 본 화에서 멈췄으면 다음 화를 이어 볼 곳으로
+  const next = p.read?.[p.ep] ? w.episodes[i + 1] : null;
+  return { ep: next || w.episodes[i], at: p.at, finished: !!p.read?.[p.ep] && !next };
+}
+function showShelf() {
+  document.title = "웹툰 보관함";
+  const bytes = db.works.reduce((s, w) => s + (w.cover?.size || 0) + w.episodes.reduce((t, e) => t + e.pages.reduce((u, p) => u + p.size, 0), 0), 0);
+  const recent = db.works.map((w) => ({ w, r: lastRead(w) })).filter((x) => x.r && !x.r.finished).sort((a, b) => b.r.at - a.r.at)[0];
+  const works = [...db.works].sort((a, b) => b.updated.localeCompare(a.updated));
+  view.replaceChildren(el("div", { class: "wrap" },
+    el("header", { class: "bar" },
+      el("div", { class: "brand" }, el("img", { src: "icons/icon.svg", alt: "" }), "웹툰 보관함"),
+      el("button", { class: "ghost", onclick: () => { localStorage.removeItem(TOKEN_KEY); showLogin(); } }, "로그아웃"),
+      works.length ? el("button", { class: "primary", onclick: () => editWork() }, "새 작품") : null),
+    recent ? el("a", { class: "resume", href: `#/${recent.w.id}/${recent.r.ep.id}` }, coverEl(recent.w), el("div", {}, el("b", {}, recent.w.title), el("span", {}, recent.r.ep.title)), el("em", {}, "이어 보기")) : null,
+    works.length
+      ? el("main", { class: "shelf" }, works.map((w) => el("a", { class: "work", href: `#/${w.id}` }, coverEl(w), el("h2", {}, w.title),
+          el("p", {}, `${w.episodes.length}화 · ${w.status === "done" ? "완결" : "연재 중"}`))))
+      : el("main", { class: "empty" }, el("h2", {}, "첫 작품을 넣어 보세요"), el("p", {}, "작품을 만든 다음 회차별로 그림을 올리면 돼요."), el("button", { class: "primary", onclick: () => editWork() }, "새 작품")),
+    works.length ? el("p", { class: "usage" }, `웹툰이 쓰는 용량 ${fmtSize(bytes)} (무료 ${fmtSize(FREE_BYTES).replace(".00", "")}를 다른 보관함과 함께 써요)`) : null));
+}
+
+// ── 화면: 작품 ─────────────────────────────────────
+let newestFirst = false;
+function showWork(w) {
+  document.title = w.title;
+  const p = db.progress[w.id], last = lastRead(w);
+  const go = last && !last.finished ? last.ep : w.episodes[0];
+  const folder = picker({ webkitdirectory: true, multiple: true }, (f) => pickFolder(w, f));
+  const list = newestFirst ? [...w.episodes].reverse() : w.episodes;
+  view.replaceChildren(el("div", { class: "wrap" },
+    el("header", { class: "bar" }, el("a", { class: "ghost back", href: "#/" }, "← 책장"), el("button", { class: "ghost", onclick: () => editWork(w) }, "작품 고치기")),
+    el("main", {},
+      el("section", { class: "whead" }, coverEl(w), el("div", {},
+        el("h1", {}, w.title),
+        el("p", { class: "meta" }, `${w.episodes.length}화 · ${w.status === "done" ? "완결" : "연재 중"} · ${fmtDate(w.updated)}`),
+        w.desc ? el("p", { class: "desc" }, w.desc) : null,
+        go ? el("div", { class: "acts" }, el("a", { class: "primary", href: `#/${w.id}/${go.id}` }, last && !last.finished ? `${go.title} 이어 보기` : "첫 화부터 보기")) : null)),
+      w.memo ? el("details", { class: "memo" }, el("summary", {}, "제작 메모"), el("div", {}, w.memo)) : null,
+      el("div", { class: "ephead" }, el("h2", {}, "회차"),
+        w.episodes.length > 1 ? el("button", { class: "ghost", onclick: () => { newestFirst = !newestFirst; showWork(w); } }, newestFirst ? "첫 화부터" : "최신 화부터") : null,
+        w.episodes.length > 1 ? el("button", { class: "ghost", onclick: () => orderEpisodes(w) }, "순서 바꾸기") : null),
+      el("ul", { class: "eps" }, list.map((e) => el("li", { class: p?.read?.[e.id] ? "read" : p?.ep === e.id ? "now" : null },
+        el("a", { href: `#/${w.id}/${e.id}` }, el("img", { src: src(e.pages[0]), alt: "", loading: "lazy" }),
+          el("div", {}, el("b", {}, e.title), el("span", {}, fmtDate(e.date) + (p?.read?.[e.id] ? " · 봤어요" : p?.ep === e.id ? " · 보는 중" : "")))),
+        el("button", { class: "ghost", "aria-label": `${e.title} 고치기`, onclick: () => editEpisode(w, e) }, "고치기")))),
+      el("div", { class: "acts" }, el("button", { class: w.episodes.length ? "btn" : "primary", onclick: () => editEpisode(w) }, "회차 올리기"),
+        "webkitdirectory" in folder && matchMedia("(pointer: fine)").matches ? el("button", { class: "btn", onclick: () => folder.click() }, "폴더로 여러 화 올리기") : null, folder))));
+}
+function orderEpisodes(w) {
+  const list = [...w.episodes], ul = el("ul", { class: "eps" });
+  const paint = () => ul.replaceChildren(...list.map((e, i) => el("li", {}, el("a", {}, el("b", {}, e.title)),
+    el("button", { type: "button", class: "ghost", "aria-label": `${e.title} 위로`, disabled: i === 0, onclick: () => { list.splice(i - 1, 0, ...list.splice(i, 1)); paint(); } }, "↑"),
+    el("button", { type: "button", class: "ghost", "aria-label": `${e.title} 아래로`, disabled: i === list.length - 1, onclick: () => { list.splice(i + 1, 0, ...list.splice(i, 1)); paint(); } }, "↓"))));
+  paint();
+  openDialog("회차 순서", [el("button", { type: "button", class: "btn", onclick: () => { list.sort((a, b) => natural(a.title, b.title)); paint(); } }, "제목 순서로 정렬"), ul],
+    { save: () => op("ep.order", { work: w.id, ids: list.map((e) => e.id) }) });
+}
+
+// ── 화면: 뷰어 ─────────────────────────────────────
+let leaveReader = null;
+function showReader(w, ep) {
+  document.title = `${ep.title} - ${w.title}`;
+  const i = w.episodes.indexOf(ep), prev = w.episodes[i - 1], next = w.episodes[i + 1];
+  const to = (e) => location.replace(`#/${w.id}/${e.id}`); // 뒤로 가기를 누르면 바로 작품 화면으로
+  const pct = el("span");
+  const imgs = ep.pages.map((p, n) => el("img", { src: src(p), width: p.w || null, height: p.h || null, alt: `${n + 1}번 그림`, class: p.c ? "c" : null, loading: n < 2 ? "eager" : "lazy", decoding: "async" }));
+  const strip = el("main", { class: "strip" }, imgs);
+  const toggle = (key, label) => {
+    const b = el("button", { "aria-pressed": String(settings[key]), onclick: () => {
+      const at = where();
+      settings[key] = !settings[key]; localStorage.setItem(SET_KEY, JSON.stringify(settings));
+      b.setAttribute("aria-pressed", String(settings[key])); root.classList.toggle(key, settings[key]); b.textContent = label();
+      goTo(at);
+    } }, label());
+    return b;
+  };
+  const root = el("div", { class: `reader${settings.dark ? " dark" : ""}${settings.gap ? " gap" : ""}` },
+    el("div", { class: "rbar rtop" }, el("a", { href: `#/${w.id}`, "aria-label": "작품으로 돌아가기" }, "←"), el("b", {}, ep.title),
+      toggle("gap", () => (settings.gap ? "붙여 보기" : "띄워 보기")), toggle("dark", () => (settings.dark ? "흰 배경" : "검은 배경"))),
+    strip,
+    el("div", { class: "rend" },
+      ep.memo ? el("details", { class: "memo" }, el("summary", {}, "이 화의 메모"), el("div", {}, ep.memo)) : null,
+      next ? el("button", { class: "primary", onclick: () => to(next) }, `다음: ${next.title}`) : el("p", {}, w.status === "done" ? "마지막 화예요." : "여기까지 올렸어요."),
+      el("a", { class: "plain", href: `#/${w.id}` }, "회차 목록")),
+    el("div", { class: "rbar rbot" }, el("button", { disabled: !prev, onclick: () => to(prev) }, "이전 화"), pct, el("button", { disabled: !next, onclick: () => to(next) }, "다음 화")));
+
+  // 위치는 "몇 번째 그림의 어디쯤"으로 기억해서 화면 크기가 달라도 맞아요.
+  const where = () => {
+    let n = 0;
+    while (n < imgs.length - 1 && imgs[n].getBoundingClientRect().bottom <= 0) n++;
+    const r = imgs[n].getBoundingClientRect();
+    return { page: n, off: r.height ? Math.min(1, Math.max(0, -r.top / r.height)) : 0 };
+  };
+  const goTo = ({ page, off }) => {
+    const img = imgs[Math.min(page, imgs.length - 1)], r = img.getBoundingClientRect();
+    scrollTo(0, page || off ? r.top + scrollY + r.height * off : 0);
+  };
+  const seen = () => strip.getBoundingClientRect().bottom <= innerHeight + 80;
+  const saved = db.progress[w.id];
+  let done = !!saved?.read?.[ep.id], dirty = false, timer = null, lastY = 0, alive = true;
+  const save = (leaving) => {
+    clearTimeout(timer); timer = null;
+    if (!dirty) return;
+    dirty = false;
+    const body = { work: w.id, ep: ep.id, ...pos, done };
+    const p = (db.progress[w.id] ||= { read: {} });
+    Object.assign(p, { ep: ep.id, page: pos.page, off: pos.off, at: Date.now() });
+    if (done) (p.read ||= {})[ep.id] = 1;
+    post("/api/webtoon/progress", body, leaving ? { keepalive: true } : {}).catch(() => { if (alive) dirty = true; });
+  };
+  let pos = { page: 0, off: 0 };
+  const onScroll = () => {
+    if (!alive) return;
+    pos = where();
+    if (seen()) done = true;
+    const h = strip.offsetHeight - innerHeight;
+    pct.textContent = `${h > 0 ? Math.min(100, Math.max(0, Math.round((scrollY / h) * 100))) : 100}%`;
+    if (Math.abs(scrollY - lastY) > 12) { root.classList.toggle("clean", scrollY > lastY && scrollY > 80 && !seen()); lastY = scrollY; }
+    dirty = true;
+    timer ||= setTimeout(() => save(), 4000);
+  };
+  const onHide = () => { if (document.hidden) save(true); };
+  const onKey = (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key === "ArrowRight" && next) to(next);
+    else if (e.key === "ArrowLeft" && prev) to(prev);
+    else if (e.key === "Escape") location.hash = `#/${w.id}`;
+  };
+  strip.addEventListener("click", () => root.classList.toggle("clean"));
+  view.replaceChildren(root);
+  // 다 본 화를 다시 열면 처음부터
+  goTo(saved?.ep === ep.id && !done ? { page: saved.page || 0, off: saved.off || 0 } : { page: 0, off: 0 });
+  lastY = scrollY;
+  onScroll();
+  addEventListener("scroll", onScroll, { passive: true });
+  document.addEventListener("visibilitychange", onHide);
+  addEventListener("pagehide", onHide);
+  document.addEventListener("keydown", onKey);
+  leaveReader = () => {
+    save(true); alive = false;
+    removeEventListener("scroll", onScroll);
+    document.removeEventListener("visibilitychange", onHide);
+    removeEventListener("pagehide", onHide);
+    document.removeEventListener("keydown", onKey);
+  };
+}
+
+// ── 길 찾기 + 로그인 ───────────────────────────────
+function route() {
+  leaveReader?.(); leaveReader = null;
+  if (!db.at) return;
+  const [, id, epId] = location.hash.split("/");
+  const w = db.works.find((x) => x.id === id), ep = w?.episodes.find((e) => e.id === epId);
+  if (w && ep) return showReader(w, ep);
+  if (w) showWork(w); else showShelf();
+}
+addEventListener("hashchange", () => { for (const d of document.querySelectorAll("dialog")) if (!busy) d.close(); route(); if (!leaveReader) scrollTo(0, 0); });
+// 오래 열어 둔 화면으로 돌아오면 목록과 그림 주소를 새로 받아요.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !db.at || Date.now() - db.at < 10 * 60000 || busy || document.querySelector("dialog")) return;
+  refresh().then(() => { if (!leaveReader) route(); }).catch(() => {});
+});
+
+function showLogin(msg = "") {
+  leaveReader?.(); leaveReader = null;
+  for (const d of document.querySelectorAll("dialog")) d.close();
+  db.at = 0;
+  view.replaceChildren();
+  $("login").hidden = false; $("err").textContent = msg; $("pw").focus();
+}
+$("login").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("loginBtn").disabled = true; $("err").textContent = "";
+  try {
+    const res = await fetch(API + "/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("pw").value }) });
+    if (!res.ok) { $("err").textContent = "비밀번호가 맞지 않아요."; return; }
+    localStorage.setItem(TOKEN_KEY, (await res.json()).token);
+    $("pw").value = "";
+    await start();
+  } catch { $("err").textContent = "연결이 안 돼요. 잠시 뒤 다시 해 주세요."; }
+  finally { $("loginBtn").disabled = false; }
+});
+async function start() {
+  if (!localStorage.getItem(TOKEN_KEY)) return showLogin();
+  try {
+    await refresh();
+    $("login").hidden = true;
+    route();
+  } catch (e) {
+    if (e instanceof LoggedOut) return;
+    $("login").hidden = true;
+    view.replaceChildren(el("div", { class: "wrap empty" }, el("h2", {}, "목록을 불러오지 못했어요"), el("p", {}, "인터넷 연결을 확인해 주세요."), el("button", { class: "primary", onclick: start }, "다시 불러오기")));
+  }
+}
+history.scrollRestoration = "manual";
+start();
