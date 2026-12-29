@@ -182,8 +182,10 @@ function pickButtons(onpick) {
   return [el("div", { class: "acts" }, el("button", { type: "button", class: "btn", onclick: () => photos.click() }, "그림 고르기"),
     touch ? el("button", { type: "button", class: "btn", onclick: () => any.click() }, "파일에서 고르기") : null), photos, any];
 }
+// 폰은 고른 순서 그대로 써요. PC 파일 창은 고른 순서를 안 지켜서 이름 순서로 놓아요.
+const pickedOrder = (files) => (touch ? files : files.sort((a, b) => natural(a.name, b.name)));
 const PICK_HINT = touch
-  ? "한 장만 골라지면 첫 그림을 길게 눌러 보세요. 다시 고르면 뒤에 더해져요."
+  ? "여러 장을 고르면 고른 순서대로 놓여요. 한 장만 골라지면 첫 그림을 길게 눌러 보세요."
   : "여러 장을 한꺼번에 고르면 파일 이름 순서로 놓여요. 여기로 끌어다 놓아도 돼요.";
 const coverOf = (w) => w.cover || w.episodes[0]?.pages[0] || null;
 const coverEl = (w) => { const c = coverOf(w); return c ? el("img", { class: "cover", src: src(c), alt: "", loading: "lazy" }) : el("div", { class: "cover none" }, w.title); };
@@ -237,7 +239,24 @@ function editEpisode(w, ep) {
   const memo = el("textarea", { value: ep?.memo, maxlength: 20000 });
   const grid = el("div", { class: "pages" }), count = el("p", { class: "hint", role: "status" });
   const swap = (i, j) => { [items[i], items[j]] = [items[j], items[i]]; paint(); };
+  // 순서 정하기: 그림을 누른 차례가 순서가 돼요. 안 누른 그림은 원래 차례대로 뒤에.
+  let taps = null;
+  const applyTaps = () => { if (taps) items.splice(0, items.length, ...taps, ...items.filter((it) => !taps.includes(it))); taps = null; };
+  const orderBtn = el("button", { type: "button", class: "btn", onclick: () => { if (taps) applyTaps(); else taps = []; paint(); } });
   const paint = () => {
+    orderBtn.hidden = items.length < 2;
+    orderBtn.textContent = taps ? "순서 정하기 끝" : "눌러서 순서 정하기";
+    if (taps) {
+      count.textContent = `첫 그림부터 차례로 눌러 주세요. ${taps.length}/${items.length}`;
+      return grid.replaceChildren(...items.map((it, i) => {
+        const n = taps.indexOf(it) + 1;
+        return el("button", { type: "button", class: n ? "pg tap on" : "pg tap", "aria-label": n ? `${n}번째로 정함` : `그림 ${i + 1}, 아직 안 정함`, onclick: () => {
+          if (n) taps.splice(n - 1, 1); else taps.push(it);
+          if (taps.length === items.length) applyTaps();
+          paint();
+        } }, el("img", { src: it.url || src(it.pages[0]), alt: "" }), el("b", {}, n ? String(n) : ""));
+      }));
+    }
     grid.replaceChildren(...items.map((it, i) => el("div", { class: "pg" },
       el("img", { src: it.url || src(it.pages[0]), alt: "", loading: "lazy" }),
       el("small", {}, String(i + 1)),
@@ -248,7 +267,7 @@ function editEpisode(w, ep) {
     count.textContent = items.length ? `그림 ${items.length}장` : "아직 고른 그림이 없어요.";
   };
   const add = (files) => {
-    const ok = files.filter(isImage).sort((a, b) => natural(a.name, b.name));
+    const ok = pickedOrder(files.filter(isImage));
     if (ok.length < files.length) toast(`그림이 아닌 파일 ${files.length - ok.length}개는 뺐어요.`);
     for (const file of ok) items.push({ file, url: URL.createObjectURL(file) });
     paint();
@@ -261,13 +280,14 @@ function editEpisode(w, ep) {
   paint();
   const free = () => items.forEach((it) => it.url && URL.revokeObjectURL(it.url));
   openDialog(ep ? "회차 고치기" : "새 회차", [
-    el("label", {}, "회차 제목", title), drop, count, grid,
+    el("label", {}, "회차 제목", title), drop, el("div", { class: "cnt" }, count, orderBtn), grid,
     el("label", {}, "메모", el("small", {}, "이 화에 쓴 프롬프트나 다음 화에 이어질 내용"), memo),
   ], {
     saveLabel: ep ? "저장" : "올리기",
     onClose: free,
     async save() {
       if (!items.length) throw new Error("그림을 한 장 이상 골라 주세요.");
+      applyTaps();
       const fresh = items.filter((it) => it.file);
       const todo = fresh.filter((it) => !it.pages);
       if (todo.length) await withJob("그림 올리는 중", todo.length, async (tick) => {
@@ -361,7 +381,7 @@ function editMany(w) {
     })));
   };
   const add = (files) => {
-    const ok = files.filter(isImage).sort((a, b) => natural(a.name, b.name));
+    const ok = pickedOrder(files.filter(isImage));
     if (ok.length < files.length) toast(`그림이 아닌 파일 ${files.length - ok.length}개는 뺐어요.`);
     const n = Math.max(1, Math.floor(Number(per.value)) || 1);
     ok.forEach((file, i) => items.push({ file, url: URL.createObjectURL(file), head: i % n === 0 }));
