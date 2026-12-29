@@ -8,7 +8,7 @@ const SLICE_H = 6000;   // 이보다 긴 그림은 나눠 올리고 뷰어에서
 
 const $ = (id) => document.getElementById(id);
 const view = $("view");
-const db = { works: [], progress: {}, sig: "", at: 0 };
+const db = { works: [], progress: {}, crop: null, sig: "", at: 0 };
 let settings = { dark: false, gap: false };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SET_KEY) || "{}")); } catch {}
 
@@ -62,13 +62,13 @@ async function encode(canvas) {
   if (!b) throw new Error("그림을 바꾸지 못했어요.");
   return b;
 }
-function draw(bmp, sy, sh, w, h) {
+function draw(bmp, sy, sh, w, h, sx = 0, sw = bmp.width) {
   const c = document.createElement("canvas");
   c.width = w; c.height = h;
   const g = c.getContext("2d");
   g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); // 투명한 곳은 흰색으로
   g.imageSmoothingQuality = "high";
-  g.drawImage(bmp, 0, sy, bmp.width, sh, 0, 0, w, h);
+  g.drawImage(bmp, sx, sy, sw, sh, 0, 0, w, h);
   return c;
 }
 // 시계 방향으로 90도씩 rot 번 돌린 그림
@@ -85,7 +85,11 @@ function rotated(bmp, rot, maxW = MAX_W, maxH = Infinity) {
   return c;
 }
 // 올릴 것: 파일, 또는 {file, rot, crop}, 또는 이미 올라간 그림을 고칠 때 {page, rot, crop}
-// crop {t, b}: 돌린 뒤 위아래에서 잘라낼 길이. 그림 너비를 1로 본 값이라 해상도가 달라도 같은 자리가 잘려요.
+// crop {t, r, b, l}: 돌린 뒤 네 가장자리에서 잘라낼 길이. 그림 너비를 1로 본 값이라 해상도가 달라도 같은 자리가 잘려요.
+function kept(pic, crop) {
+  const [t, r, b, l] = ["t", "r", "b", "l"].map((k) => Math.round((crop?.[k] || 0) * pic.width));
+  return { x: l, y: t, w: pic.width - l - r, h: pic.height - t - b };
+}
 async function prepare(source) {
   const { rot = 0, page, crop } = source;
   let file = source instanceof File ? source : source.file, bmp;
@@ -99,14 +103,13 @@ async function prepare(source) {
   if (rot) { const c = rotated(bmp, rot); bmp.close(); bmp = c; }
   try {
     if (!rot && !crop && file.type === "image/gif") return [{ blob: file, w: bmp.width, h: bmp.height }]; // 움직이는 그림은 그대로
-    const scale = Math.min(1, MAX_W / bmp.width);
-    const top = Math.round((crop?.t || 0) * bmp.width), left = bmp.height - top - Math.round((crop?.b || 0) * bmp.width);
-    if (left < 1) throw new Error("잘라낼 범위가 그림보다 커요. 자르기를 다시 정해 주세요.");
-    const W = Math.round(bmp.width * scale), H = Math.max(1, Math.round(left * scale));
+    const { x, y, w, h } = kept(bmp, crop), scale = Math.min(1, MAX_W / w);
+    if (w < 1 || h < 1) throw new Error("잘라낼 범위가 그림보다 커요. 자르기를 다시 정해 주세요.");
+    const W = Math.max(1, Math.round(w * scale)), H = Math.max(1, Math.round(h * scale));
     const n = Math.ceil(H / SLICE_H), out = [];
     for (let i = 0; i < n; i++) {
       const y0 = Math.round((H * i) / n), y1 = Math.round((H * (i + 1)) / n);
-      const blob = await encode(draw(bmp, top + (y0 * left) / H, ((y1 - y0) * left) / H, W, y1 - y0));
+      const blob = await encode(draw(bmp, y + (y0 * h) / H, ((y1 - y0) * h) / H, W, y1 - y0, x, w));
       out.push({ blob, w: W, h: y1 - y0, ...(i ? { c: 1 } : {}) });
     }
     // 줄이거나 나눌 필요가 없고 원래 파일이 더 작으면 원본 그대로
@@ -219,9 +222,9 @@ function thumb(it, onknown) {
   if (it.crop) { // 잘린 모습 그대로
     const c = el("canvas", { role: "img", "aria-label": "자른 그림" });
     loadImg(it).then((i) => {
-      const full = rotated(i, it.rot || 0, 300, 3000), top = Math.round(it.crop.t * full.width), h = full.height - top - Math.round(it.crop.b * full.width);
-      c.width = full.width; c.height = Math.max(1, h);
-      c.getContext("2d").drawImage(full, 0, -top);
+      const full = rotated(i, it.rot || 0, 300, 3000), k = kept(full, it.crop);
+      c.width = Math.max(1, k.w); c.height = Math.max(1, k.h);
+      c.getContext("2d").drawImage(full, -k.x, -k.y);
     }).catch(() => {});
     return c;
   }
@@ -237,46 +240,82 @@ function thumb(it, onknown) {
 const rotateBtn = (it, n, paint) => canEdit(it)
   ? el("button", { type: "button", "aria-label": `${n}번 그림 오른쪽으로 돌리기`, onclick: () => { it.rot = ((it.rot || 0) + 1) % 4; uncrop([it]); paint(); } }, "돌리기") : null;
 const cropBtn = (it, n, items, paint) => canEdit(it)
-  ? el("button", { type: "button", "aria-label": `${n}번 그림 위아래 자르기`, onclick: () => cropDialog(items, it, paint) }, it.crop ? "잘림" : "자르기") : null;
-// 돌리면 위아래가 달라지니 자르기는 다시 정해야 해요
+  ? el("button", { type: "button", "aria-label": `${n}번 그림 가장자리 자르기`, onclick: () => cropDialog(items, it, paint) }, it.crop ? "잘림" : "자르기") : null;
+// 돌리면 방향이 달라지니 자르기는 다시 정해야 해요
 function uncrop(list) {
   const had = list.filter((it) => it.crop);
   for (const it of had) it.crop = null;
   if (had.length) toast("돌린 그림은 자르기를 다시 정해 주세요.");
 }
 
-// 위아래 자르기. 마지막에 쓴 범위를 기억해서 다음 화에서 바로 쓸 수 있어요.
+// 가장자리 자르기. '이 값 저장'을 누르면 서버에 저장돼서 폰과 PC 어디서든 그 값으로 열려요.
+// 저장한 값이 없으면 이 기기에서 마지막에 쓴 값으로 열어요.
 const CROP_KEY = "webtoon_crop";
+const SIDES = ["t", "b", "l", "r"];
 async function cropDialog(items, it, paint) {
   let img;
   try { img = await loadImg(it); } catch { return toast("그림을 열 수 없어요."); }
   const side = (it.rot || 0) % 2, W = side ? img.height : img.width, H = side ? img.width : img.height;
-  let last = { t: 0, b: 0 };
-  try { Object.assign(last, JSON.parse(localStorage.getItem(CROP_KEY) || "{}")); } catch {}
-  const from = it.crop || last, max = H - Math.min(H, 20); // 적어도 20px 은 남겨요
-  let t = Math.round(from.t * W), b = Math.round(from.b * W);
-  if (t + b > max) t = b = 0;
+  let last = {};
+  try { last = JSON.parse(localStorage.getItem(CROP_KEY)) || {}; } catch {}
+  const px = (c) => Object.fromEntries(SIDES.map((k) => [k, Math.round((c?.[k] || 0) * W)]));
+  const other = { t: "b", b: "t", l: "r", r: "l" }, full = (k) => (k === "t" || k === "b" ? H : W);
+  const max = (k) => full(k) - Math.min(full(k), 20); // 적어도 20px 은 남겨요
+  const fits = (v) => v.t + v.b <= max("t") && v.l + v.r <= max("l");
+  let v = px(it.crop || db.crop || last);
+  if (!fits(v)) v = px(null);
+  const set = (k, n) => (v[k] = Math.max(0, Math.min(Math.round(n) || 0, max(k) - v[other[k]])));
+
   const canvas = rotated(img, it.rot || 0, 1000, 2400);
-  const shadeT = el("div", { class: "shade top" }), shadeB = el("div", { class: "shade bottom" });
-  const stage = el("div", { class: "stage" }, canvas, shadeT, shadeB);
-  const num = (label, set) => { const i = el("input", { type: "number", min: 0, max, inputmode: "numeric", oninput: () => { set(Math.round(Number(i.value)) || 0); show(i); } }); return [i, el("label", {}, label, i)]; };
-  const setT = (v) => (t = Math.max(0, Math.min(v, max - b))), setB = (v) => (b = Math.max(0, Math.min(v, max - t)));
-  const [inT, labT] = num("위에서 자르기 (px)", setT), [inB, labB] = num("아래에서 자르기 (px)", setB);
+  const shade = {}, input = {}, labels = [];
+  for (const [k, cls, name] of [["t", "top", "위"], ["b", "bottom", "아래"], ["l", "left", "왼쪽"], ["r", "right", "오른쪽"]]) {
+    shade[k] = el("div", { class: "shade " + cls });
+    input[k] = el("input", { type: "number", min: 0, max: max(k), inputmode: "numeric", oninput: () => { set(k, Number(input[k].value)); show(k); } });
+    labels.push(el("label", {}, name + " (px)", input[k]));
+  }
+  const stage = el("div", { class: "stage" }, canvas, SIDES.map((k) => shade[k]));
+  const same = (c) => { const p = px(c); return SIDES.every((k) => p[k] === v[k]); };
+  const ratio = () => (SIDES.some((k) => v[k]) ? Object.fromEntries(SIDES.map((k) => [k, v[k] / W])) : null);
+  const note = el("span", { class: "hint", role: "status" });
+  const saveBtn = el("button", { type: "button", class: "btn", onclick: async () => {
+    saveBtn.disabled = true; note.textContent = "저장하는 중…";
+    try { db.crop = (await post("/api/webtoon/crop", { crop: ratio() })).crop; show(); }
+    catch (e) { note.textContent = e.message; }
+    saveBtn.disabled = false;
+  } }, "이 값 저장");
+  const loadBtn = el("button", { type: "button", class: "btn", onclick: () => {
+    const p = px(db.crop);
+    if (!fits(p)) return void (note.textContent = "이 그림에는 저장한 값이 너무 커요.");
+    v = p; show();
+  } }, "저장한 값 쓰기");
   const show = (typing) => {
-    shadeT.style.height = (t / H) * 100 + "%"; shadeB.style.height = (b / H) * 100 + "%";
-    if (typing !== inT) inT.value = String(t);
-    if (typing !== inB) inB.value = String(b);
+    for (const k of SIDES) {
+      shade[k].style[k === "t" || k === "b" ? "height" : "width"] = (v[k] / full(k)) * 100 + "%";
+      if (typing !== k) input[k].value = String(v[k]);
+    }
+    const saved = same(db.crop);
+    saveBtn.hidden = saved; loadBtn.hidden = saved || !db.crop;
+    note.textContent = saved && db.crop ? "저장한 값이에요. 다음에도 이대로 열려요." : "";
   };
-  // 누른 곳에서 가까운 선을 잡고 끌어요
-  let grab = null;
-  const yOf = (e) => { const q = stage.getBoundingClientRect(); return Math.round(((e.clientY - q.top) / q.height) * H); };
-  stage.addEventListener("pointerdown", (e) => { const y = yOf(e); grab = Math.abs(y - t) <= Math.abs(y - (H - b)) ? setT : setB; stage.setPointerCapture(e.pointerId); move(e); });
-  const move = (e) => { if (grab) { grab(grab === setT ? yOf(e) : H - yOf(e)); show(); } };
-  stage.addEventListener("pointermove", move);
-  for (const n of ["pointerup", "pointercancel"]) stage.addEventListener(n, () => (grab = null));
+  // 위아래로 끌면 위·아래 선이, 옆으로 끌면 왼쪽·오른쪽 선이 움직여요. 둘 중에서는 누른 곳에 가까운 선.
+  let drag = null;
+  stage.addEventListener("pointerdown", (e) => { if (drag) return; drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; stage.setPointerCapture(e.pointerId); });
+  stage.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== drag?.id) return;
+    const q = stage.getBoundingClientRect(), dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.k) {
+      if (Math.hypot(dx, dy) < 5) return;
+      const x = ((drag.x - q.left) / q.width) * W, y = ((drag.y - q.top) / q.height) * H;
+      drag.k = Math.abs(dy) >= Math.abs(dx) ? (Math.abs(y - v.t) <= Math.abs(H - v.b - y) ? "t" : "b") : (Math.abs(x - v.l) <= Math.abs(W - v.r - x) ? "l" : "r");
+      drag.from = v[drag.k];
+    }
+    const k = drag.k, by = k === "t" || k === "b" ? (dy / q.height) * H : (dx / q.width) * W;
+    set(k, drag.from + (k === "t" || k === "l" ? by : -by)); show();
+  });
+  for (const n of ["pointerup", "pointercancel"]) stage.addEventListener(n, (e) => { if (e.pointerId === drag?.id) drag = null; });
   const apply = (list) => {
-    const crop = t || b ? { t: t / W, b: b / W } : null;
-    localStorage.setItem(CROP_KEY, JSON.stringify(crop || { t: 0, b: 0 }));
+    const crop = ratio();
+    localStorage.setItem(CROP_KEY, JSON.stringify(crop || {}));
     let skipped = 0;
     for (const x of list) {
       const s = (x.rot || 0) % 2, w = s ? x.nh : x.nw, h = s ? x.nw : x.nh;
@@ -286,12 +325,12 @@ async function cropDialog(items, it, paint) {
     if (skipped) toast(`${skipped}장은 짧거나 나눠 올린 그림이라 자르지 않았어요.`);
     d.close(); paint();
   };
-  const d = el("dialog", { "aria-label": "위아래 자르기", class: "crop" }, el("form", { onsubmit: (e) => { e.preventDefault(); apply(items.length > 1 ? items : [it]); } },
-    el("h2", {}, "위아래 자르기"),
+  const d = el("dialog", { "aria-label": "가장자리 자르기", class: "crop" }, el("form", { onsubmit: (e) => { e.preventDefault(); apply(items.length > 1 ? items : [it]); } },
+    el("h2", {}, "가장자리 자르기"),
     el("p", { class: "hint" }, "파란 선을 끌거나 숫자를 넣으세요. 어두운 부분이 잘려요."),
-    stage, el("div", { class: "two" }, labT, labB),
+    stage, el("div", { class: "four" }, labels), el("div", { class: "cropsave" }, saveBtn, loadBtn, note),
     el("div", { class: "dfoot" },
-      el("button", { type: "button", class: "ghost sp", onclick: () => { t = b = 0; show(); } }, "안 자르기"),
+      el("button", { type: "button", class: "ghost sp", onclick: () => { v = px(null); show(); } }, "안 자르기"),
       el("button", { type: "button", class: "btn", onclick: () => d.close() }, "취소"),
       items.length > 1 ? el("button", { type: "button", class: "btn", onclick: () => apply([it]) }, "이 그림만") : null,
       el("button", { class: "primary" }, items.length > 1 ? "모두 적용" : "적용"))));
@@ -371,7 +410,7 @@ function editEpisode(w, ep) {
   const applyTaps = () => { if (taps) items.splice(0, items.length, ...taps, ...items.filter((it) => !taps.includes(it))); taps = null; };
   const orderBtn = el("button", { type: "button", class: "btn", onclick: () => { if (taps) applyTaps(); else taps = []; paint(); } });
   const standBtn = standAll(() => items, () => paint());
-  const allCrop = el("button", { type: "button", class: "btn", onclick: () => cropDialog(items, items.find(canEdit), () => paint()) }, "위아래 자르기");
+  const allCrop = el("button", { type: "button", class: "btn", onclick: () => cropDialog(items, items.find(canEdit), () => paint()) }, "가장자리 자르기");
   const paint = () => {
     standBtn.update(); if (taps) standBtn.hidden = true;
     allCrop.hidden = !!taps || !items.some(canEdit);
@@ -498,7 +537,7 @@ function editMany(w) {
   };
   const swap = (i, j) => { for (const k of ["file", "url", "rot", "wide", "crop", "nw", "nh"]) [items[i][k], items[j][k]] = [items[j][k], items[i][k]]; paint(); };
   const standBtn = standAll(() => items, () => paint());
-  const allCrop = el("button", { type: "button", class: "btn", onclick: () => cropDialog(items, items.find(canEdit), () => paint()) }, "위아래 자르기");
+  const allCrop = el("button", { type: "button", class: "btn", onclick: () => cropDialog(items, items.find(canEdit), () => paint()) }, "가장자리 자르기");
   const paint = () => {
     const gs = groups();
     standBtn.update();

@@ -165,10 +165,16 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .pg.tap canvas { height: 150px; }
 .pg .no { position: absolute; z-index: 1; top: 6px; left: 6px; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 12px; background: rgba(0,0,0,.6); color: #fff; font-size: 12.5px; display: grid; place-items: center; }
 .pg button { padding: 0; white-space: nowrap; }
-.stage { position: relative; justify-self: center; touch-action: none; cursor: ns-resize; user-select: none; max-width: 100%; line-height: 0; }
+.stage { position: relative; justify-self: center; touch-action: none; cursor: move; user-select: none; max-width: 100%; line-height: 0; }
 .stage canvas { max-width: 100%; max-height: 50dvh; display: block; }
-.shade { position: absolute; left: 0; right: 0; background: rgba(0,0,0,.62); pointer-events: none; }
+.shade { position: absolute; background: rgba(0,0,0,.62); pointer-events: none; }
+.shade.top, .shade.bottom { left: 0; right: 0; } .shade.left, .shade.right { top: 0; bottom: 0; }
 .shade.top { top: 0; border-bottom: 3px solid #5B74FF; } .shade.bottom { bottom: 0; border-top: 3px solid #5B74FF; }
+.shade.left { left: 0; border-right: 3px solid #5B74FF; } .shade.right { right: 0; border-left: 3px solid #5B74FF; }
 .shade::after { content: ""; position: absolute; left: 50%; width: 44px; height: 14px; margin-left: -22px; border-radius: 7px; background: #5B74FF; }
 .shade.top::after { bottom: -9px; } .shade.bottom::after { top: -9px; }
+.shade.left::after, .shade.right::after { left: auto; top: 50%; width: 14px; height: 44px; margin: -22px 0 0; }
+.shade.left::after { right: -9px; } .shade.right::after { left: -9px; }
+.four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; } .four input { width: 100%; min-width: 0; }
+.cropsave { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .cropsave .hint { flex: 1; margin: 0; }
 .crop .dfoot { gap: 6px; } .crop .dfoot .btn, .crop .dfoot .primary { padding: 9px 11px; }
