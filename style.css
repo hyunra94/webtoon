@@ -140,3 +140,8 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .reader details.memo { background: none; border-color: #8888; text-align: left; width: 100%; max-width: 520px; }
 .reader details.memo div { color: inherit; }
 .reader a:focus-visible, .reader button:focus-visible { outline-color: #7F92FF; }
+.drop .acts { margin: 0; justify-content: center; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.pg.head { border-color: var(--accent); }
+.pg .split { width: 100%; font-size: 13px; }
+.pg.head .split { background: var(--accent); color: var(--accent-ink); font-weight: 600; opacity: 1; }

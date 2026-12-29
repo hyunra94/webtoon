@@ -148,7 +148,11 @@ async function withJob(label, total, fn) {
 function openDialog(title, body, { save, saveLabel = "저장", remove, removeLabel, onClose }) {
   const err = el("div", { class: "err", role: "alert" });
   const saveBtn = el("button", { class: "primary" }, saveLabel);
-  const lock = (on) => { for (const b of d.querySelectorAll("button, input, textarea, select")) b.disabled = on; };
+  let locked = [];
+  const lock = (on) => {
+    if (on) locked = [...d.querySelectorAll("button, input, textarea, select")].filter((b) => !b.disabled);
+    for (const b of locked) b.disabled = on;
+  };
   const run = async (fn) => {
     err.textContent = ""; lock(true);
     let ok = false;
@@ -171,6 +175,16 @@ const picker = (attrs, onpick) => {
   const i = el("input", { type: "file", hidden: true, ...attrs, onchange: () => { onpick([...i.files]); i.value = ""; } });
   return i;
 };
+// 그림 여러 장 고르기. 폰의 사진 고르기 창에서 여러 장이 안 골라질 때를 위해 파일 앱으로 여는 버튼도 둬요.
+const touch = matchMedia("(pointer: coarse)").matches;
+function pickButtons(onpick) {
+  const photos = picker({ accept: "image/*", multiple: true }, onpick), any = picker({ multiple: true }, onpick);
+  return [el("div", { class: "acts" }, el("button", { type: "button", class: "btn", onclick: () => photos.click() }, "그림 고르기"),
+    touch ? el("button", { type: "button", class: "btn", onclick: () => any.click() }, "파일에서 고르기") : null), photos, any];
+}
+const PICK_HINT = touch
+  ? "한 장만 골라지면 첫 그림을 길게 눌러 보세요. 다시 고르면 뒤에 더해져요."
+  : "여러 장을 한꺼번에 고르면 파일 이름 순서로 놓여요. 여기로 끌어다 놓아도 돼요.";
 const coverOf = (w) => w.cover || w.episodes[0]?.pages[0] || null;
 const coverEl = (w) => { const c = coverOf(w); return c ? el("img", { class: "cover", src: src(c), alt: "", loading: "lazy" }) : el("div", { class: "cover none" }, w.title); };
 
@@ -239,13 +253,11 @@ function editEpisode(w, ep) {
     for (const file of ok) items.push({ file, url: URL.createObjectURL(file) });
     paint();
   };
-  const inp = picker({ accept: "image/*", multiple: true }, add);
   const drop = el("div", { class: "drop",
     ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
     ondragleave: () => drop.classList.remove("over"),
     ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); if (!busy) add([...e.dataTransfer.files]); } },
-    el("button", { type: "button", class: "btn", onclick: () => inp.click() }, "그림 고르기"), inp,
-    el("p", { class: "hint" }, "여러 장을 한꺼번에 고르면 파일 이름 순서로 놓여요. PC에서는 여기로 끌어다 놓아도 돼요."));
+    pickButtons(add), el("p", { class: "hint" }, PICK_HINT));
   paint();
   const free = () => items.forEach((it) => it.url && URL.revokeObjectURL(it.url));
   openDialog(ep ? "회차 고치기" : "새 회차", [
@@ -300,17 +312,83 @@ function pickFolder(w, files) {
     el("ul", { class: "eps" }, list.map((g) => el("li", {}, el("a", {}, el("div", {}, el("b", {}, g.title), el("span", {}, `${g.files.length}장`)))))),
   ].filter(Boolean), {
     saveLabel: "모두 올리기",
-    save: () => withJob("올리는 중", total, async (tick, show) => {
-      while (list.length) {
-        const g = list[0];
-        show(`${g.title} 올리는 중`);
-        const pages = await uploadAll(g.files, tick);
-        try { await op("ep.save", { work: w.id, ep: { title: g.title, pages } }); }
-        catch (e) { discard(pages.map((p) => p.k)); throw e; }
-        list.shift(); // 중간에 끊겨도 다시 누르면 남은 화부터
-      }
-      toast("모두 올렸어요.");
-    }),
+    save: () => uploadEpisodes(w, list),
+  });
+}
+// 중간에 끊겨도 올라간 화는 list 에서 빠져서, 다시 누르면 남은 화부터 올려요.
+const uploadEpisodes = (w, list, onEach) => withJob("올리는 중", list.reduce((n, g) => n + g.files.length, 0), async (tick, show) => {
+  while (list.length) {
+    const g = list[0];
+    show(`${g.title} 올리는 중`);
+    const pages = await uploadAll(g.files, tick);
+    try { await op("ep.save", { work: w.id, ep: { title: g.title, pages } }); }
+    catch (e) { discard(pages.map((p) => p.k)); throw e; }
+    list.shift();
+    onEach?.(g);
+  }
+  toast("모두 올렸어요.");
+});
+
+// 여러 화 한꺼번에: 그림을 쭉 고른 뒤 어디서 새 화가 시작하는지만 정해요. 폰에서도 돼요.
+function editMany(w) {
+  let items = []; // {file, url, head: 여기서 새 화 시작}
+  const nums = w.episodes.map((e) => Number(e.title.match(/^(\d+)\s*화/)?.[1]) || 0);
+  const start = el("input", { type: "number", min: 0, max: 9999, inputmode: "numeric", value: String(Math.max(0, ...nums) + 1), oninput: () => paint() });
+  const per = el("input", { type: "number", min: 1, max: 999, inputmode: "numeric", value: "1", oninput: () => { split(); paint(); } });
+  const grid = el("div", { class: "pages" }), count = el("p", { class: "hint", role: "status" });
+  const split = () => { const n = Math.max(1, Math.floor(Number(per.value)) || 1); items.forEach((it, i) => (it.head = i % n === 0)); };
+  const groups = () => {
+    const out = [], base = Math.floor(Number(start.value)) || 0;
+    items.forEach((it, i) => {
+      if (it.head || !i) out.push({ title: `${base + out.length}화`, files: [], items: [] });
+      out.at(-1).files.push(it.file); out.at(-1).items.push(it);
+    });
+    return out;
+  };
+  const swap = (i, j) => { [items[i].file, items[j].file] = [items[j].file, items[i].file]; [items[i].url, items[j].url] = [items[j].url, items[i].url]; paint(); };
+  const paint = () => {
+    const gs = groups();
+    count.textContent = items.length ? `그림 ${items.length}장 → ${gs.length}개 화 (${gs[0].title}${gs.length > 1 ? ` ~ ${gs.at(-1).title}` : ""})` : "아직 고른 그림이 없어요.";
+    let i = -1;
+    grid.replaceChildren(...gs.flatMap((g) => g.items.map((it, n) => {
+      const at = ++i;
+      return el("div", { class: n ? "pg" : "pg head" }, el("img", { src: it.url, alt: "" }),
+        el("button", { type: "button", class: "split", disabled: at === 0, "aria-pressed": String(!n), onclick: () => { it.head = !!n; paint(); } }, n ? `${g.title} · ${n + 1}` : `${g.title} 시작`),
+        el("div", {},
+          el("button", { type: "button", "aria-label": `${at + 1}번 그림 앞으로`, disabled: at === 0, onclick: () => swap(at, at - 1) }, "←"),
+          el("button", { type: "button", "aria-label": `${at + 1}번 그림 빼기`, onclick: () => { URL.revokeObjectURL(it.url); items.splice(at, 1); if (it.head && !n && g.items[1]) g.items[1].head = true; paint(); } }, "✕"),
+          el("button", { type: "button", "aria-label": `${at + 1}번 그림 뒤로`, disabled: at === items.length - 1, onclick: () => swap(at, at + 1) }, "→")));
+    })));
+  };
+  const add = (files) => {
+    const ok = files.filter(isImage).sort((a, b) => natural(a.name, b.name));
+    if (ok.length < files.length) toast(`그림이 아닌 파일 ${files.length - ok.length}개는 뺐어요.`);
+    const n = Math.max(1, Math.floor(Number(per.value)) || 1);
+    ok.forEach((file, i) => items.push({ file, url: URL.createObjectURL(file), head: i % n === 0 }));
+    paint();
+  };
+  paint();
+  openDialog("여러 화 한꺼번에 올리기", [
+    el("div", { class: "drop" }, pickButtons(add), el("p", { class: "hint" }, touch ? PICK_HINT : "올릴 화의 그림을 모두 고르세요. 파일 이름 순서로 놓여요.")),
+    el("div", { class: "two" }, el("label", {}, "시작 회차", start), el("label", {}, "한 화에 그림 몇 장", per)),
+    el("p", { class: "hint" }, "화마다 장수가 다르면 그림 아래 회차 이름을 눌러서 새 화가 시작하는 곳을 바꿔요."), count, grid,
+  ], {
+    saveLabel: "모두 올리기",
+    onClose: () => items.forEach((it) => URL.revokeObjectURL(it.url)),
+    async save() {
+      const list = groups(), have = new Set(w.episodes.map((e) => e.title));
+      if (!list.length) throw new Error("그림을 한 장 이상 골라 주세요.");
+      const dup = list.find((g) => have.has(g.title));
+      if (dup) throw new Error(`${dup.title}는 이미 있어요. 시작 회차를 바꿔 주세요.`);
+      let from = Math.floor(Number(start.value)) || 0;
+      try {
+        await uploadEpisodes(w, list, (g) => {
+          items = items.filter((it) => !g.items.includes(it));
+          g.items.forEach((it) => URL.revokeObjectURL(it.url));
+          start.value = String(++from);
+        });
+      } catch (e) { w = db.works.find((x) => x.id === w.id) || w; paint(); throw e; }
+    },
   });
 }
 
@@ -365,7 +443,8 @@ function showWork(w) {
           el("div", {}, el("b", {}, e.title), el("span", {}, fmtDate(e.date) + (p?.read?.[e.id] ? " · 봤어요" : p?.ep === e.id ? " · 보는 중" : "")))),
         el("button", { class: "ghost", "aria-label": `${e.title} 고치기`, onclick: () => editEpisode(w, e) }, "고치기")))),
       el("div", { class: "acts" }, el("button", { class: w.episodes.length ? "btn" : "primary", onclick: () => editEpisode(w) }, "회차 올리기"),
-        "webkitdirectory" in folder && matchMedia("(pointer: fine)").matches ? el("button", { class: "btn", onclick: () => folder.click() }, "폴더로 여러 화 올리기") : null, folder))));
+        el("button", { class: "btn", onclick: () => editMany(w) }, "여러 화 한꺼번에 올리기"),
+        "webkitdirectory" in folder && matchMedia("(pointer: fine)").matches ? el("button", { class: "btn", onclick: () => folder.click() }, "폴더로 올리기") : null, folder))));
 }
 function orderEpisodes(w) {
   const list = [...w.episodes], ul = el("ul", { class: "eps" });
