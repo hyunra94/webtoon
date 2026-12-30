@@ -676,7 +676,110 @@ function orderEpisodes(w) {
 
 // ── 화면: 뷰어 ─────────────────────────────────────
 let leaveReader = null;
-function showReader(w, ep) {
+// 보는 화면에서 자르기. 쪽을 고르고 그림에서 자를 곳을 누르면 그 자리까지 어두워지고, 저장하면 실제로 잘라요.
+// 나눠 올린 긴 그림은 조각들을 한 그림으로 다뤄요. 자르는 길이는 그림 너비를 1로 본 값이에요.
+function readerCut({ w, ep, imgs, strip, root, where, isAlive }) {
+  const groups = [];
+  ep.pages.forEach((p, n) => (p.c && groups.length ? groups.at(-1).at.push(n) : groups.push({ at: [n], crop: null, box: null })));
+  const layer = el("div", { class: "cuts" });
+  let on = false, side = "t", last = null;
+  const place = () => {
+    if (!on) return;
+    const s = strip.getBoundingClientRect();
+    for (const g of groups) if (g.box) {
+      const a = imgs[g.at[0]].getBoundingClientRect(), z = imgs[g.at.at(-1)].getBoundingClientRect();
+      Object.assign(g.box.style, { top: a.top - s.top + "px", left: a.left - s.left + "px", width: a.width + "px", height: z.bottom - a.top + "px" });
+      for (const d of g.box.children) {
+        const k = d.dataset.k, v = g.crop[k] * a.width;
+        d.hidden = !v; d.style[k === "t" || k === "b" ? "height" : "width"] = v + "px";
+      }
+    }
+  };
+  const sides = [["t", "위"], ["b", "아래"], ["l", "왼쪽"], ["r", "오른쪽"]].map(([k, name]) =>
+    [k, el("button", { type: "button", onclick: () => { side = k; paint(); } }, name)]);
+  const undo = el("button", { type: "button", onclick: () => { last.box.remove(); last.crop = last.box = null; last = groups.findLast((g) => g.crop) || null; paint(); } }, "되돌리기");
+  const saveBtn = el("button", { type: "button", class: "save", onclick: () => save() });
+  const hint = el("p", { role: "status" });
+  const quit = el("button", { type: "button", onclick: () => set(false) }, "취소");
+  const bar = el("div", { class: "rbar cutbar" }, hint, el("div", { class: "seg" }, sides.map(([, b]) => b)), el("div", {}, quit, undo, saveBtn));
+  const paint = () => {
+    const n = groups.filter((g) => g.crop).length;
+    for (const [k, b] of sides) b.setAttribute("aria-pressed", String(k === side));
+    hint.textContent = { t: "누른 곳보다 위쪽이 잘려요.", b: "누른 곳보다 아래쪽이 잘려요.", l: "누른 곳보다 왼쪽이 잘려요.", r: "누른 곳보다 오른쪽이 잘려요." }[side];
+    undo.disabled = !last; saveBtn.disabled = !n; saveBtn.textContent = n ? `${n}장 저장` : "저장";
+    place();
+  };
+  const set = (v) => {
+    on = v; last = null; side = "t";
+    for (const g of groups) { g.box?.remove(); g.crop = g.box = null; }
+    root.classList.toggle("cut", on); root.classList.remove("clean");
+    paint();
+  };
+  const tap = (e) => {
+    const n = imgs.indexOf(e.target), g = groups.find((x) => x.at.includes(n));
+    if (!g || busy) return;
+    const a = imgs[g.at[0]].getBoundingClientRect(), z = imgs[g.at.at(-1)].getBoundingClientRect(), W = a.width, H = z.bottom - a.top;
+    const v = { t: e.clientY - a.top, b: z.bottom - e.clientY, l: e.clientX - a.left, r: a.right - e.clientX }[side];
+    const c = g.crop || { t: 0, r: 0, b: 0, l: 0 }, tall = side === "t" || side === "b";
+    const max = (tall ? H : W) / W - 0.03 - c[{ t: "b", b: "t", l: "r", r: "l" }[side]]; // 조금은 남겨요
+    if (max <= 0) return;
+    c[side] = Math.max(0, Math.min(v / W, max));
+    g.crop = c; last = g;
+    if (!g.box) layer.append((g.box = el("div", {}, [["t", "top"], ["b", "bottom"], ["l", "left"], ["r", "right"]].map(([k, cls]) => el("div", { class: "shade " + cls, "data-k": k })))));
+    paint();
+  };
+  async function save() {
+    const cut = groups.filter((g) => g.crop);
+    if (!cut.length || busy || !confirm(`그림 ${cut.length}장을 자를까요?\n저장하면 잘린 부분은 되살릴 수 없어요.`)) return;
+    const out = [], todo = []; // out: {page} 그대로, 또는 {src} 다시 올릴 것
+    for (const g of groups) {
+      const size = g.at.map((n) => { const p = ep.pages[n]; return (p.h || imgs[n].naturalHeight) / (p.w || imgs[n].naturalWidth); });
+      const H = size.reduce((a, b) => a + b, 0);
+      let y = 0, first = true;
+      g.at.forEach((n, i) => {
+        const p = ep.pages[n], c = g.crop, t = c ? Math.max(0, c.t - y) : 0, b = c ? Math.max(0, y + size[i] - (H - c.b)) : 0;
+        y += size[i];
+        if (c && size[i] - t - b < 0.002) return; // 통째로 잘린 조각
+        const item = { n, c: !first, page: p, off: (o) => Math.min(1, Math.max(0, (o * size[i] - t) / (size[i] - t - b))) };
+        first = false; out.push(item);
+        if (t || b || c?.l || c?.r) { item.src = { page: p, crop: { t, b, l: c.l, r: c.r } }; todo.push(item); }
+      });
+    }
+    const here = where();
+    for (const b of bar.querySelectorAll("button")) b.disabled = true;
+    try {
+      await withJob("그림 자르는 중", todo.length, async (tick) => {
+        let i = -1;
+        for (const p of await uploadAll(todo.map((x) => x.src), tick)) { if (!p.c) todo[++i].up = []; todo[i].up.push(p); }
+      });
+      const pages = [], start = new Map();
+      for (const x of out) {
+        start.set(x.n, { page: pages.length, off: x.off });
+        (x.up || [x.page]).forEach((p, i) => { const { c, ...rest } = p; pages.push(i || x.c ? { ...rest, c: 1 } : rest); });
+      }
+      try { await op("ep.save", { work: w.id, ep: { id: ep.id, title: ep.title, memo: ep.memo, pages } }); }
+      catch (e) { discard(todo.flatMap((x) => x.up.map((p) => p.k))); throw e; }
+      toast("잘라서 저장했어요.");
+      if (!isAlive()) return;
+      // 보던 그림에서 이어서
+      let n = here.page;
+      while (n < ep.pages.length && !start.has(n)) n++;
+      const to = start.get(n), off = to ? to.off(n === here.page ? here.off : 0) : 1;
+      const nw = db.works.find((x) => x.id === w.id), ne = nw?.episodes.find((x) => x.id === ep.id);
+      if (!ne) return route();
+      leaveReader?.(); leaveReader = null;
+      showReader(nw, ne, { page: to ? to.page : pages.length - 1, off });
+    } catch (e) {
+      toast(e.message);
+      for (const b of bar.querySelectorAll("button")) b.disabled = false;
+      paint();
+    }
+  }
+  strip.append(layer); paint();
+  return { bar, set, tap, place, get on() { return on; } };
+}
+
+function showReader(w, ep, at) {
   document.title = `${ep.title} - ${w.title}`;
   const i = w.episodes.indexOf(ep), prev = w.episodes[i - 1], next = w.episodes[i + 1];
   const to = (e) => location.replace(`#/${w.id}/${e.id}`); // 뒤로 가기를 누르면 바로 작품 화면으로
@@ -688,12 +791,13 @@ function showReader(w, ep) {
       const at = where();
       settings[key] = !settings[key]; localStorage.setItem(SET_KEY, JSON.stringify(settings));
       b.setAttribute("aria-pressed", String(settings[key])); root.classList.toggle(key, settings[key]); b.textContent = label();
-      goTo(at);
+      goTo(at); cut.place();
     } }, label());
     return b;
   };
   const root = el("div", { class: `reader${settings.dark ? " dark" : ""}${settings.gap ? " gap" : ""}` },
     el("div", { class: "rbar rtop" }, el("a", { href: `#/${w.id}`, "aria-label": "작품으로 돌아가기" }, "←"), el("b", {}, ep.title),
+      el("button", { onclick: () => cut.set(!cut.on) }, "자르기"),
       toggle("gap", () => (settings.gap ? "붙여 보기" : "띄워 보기")), toggle("dark", () => (settings.dark ? "흰 배경" : "검은 배경"))),
     strip,
     el("div", { class: "rend" },
@@ -742,19 +846,22 @@ function showReader(w, ep) {
   const onResize = () => {
     if (innerWidth === width) return;
     width = innerWidth;
-    goTo(pos); lastY = scrollY;
+    goTo(pos); lastY = scrollY; cut.place();
   };
   const onHide = () => { if (document.hidden) save(true); };
   const onKey = (e) => {
-    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.ctrlKey || e.altKey || e.metaKey || busy) return;
+    if (cut.on) { if (e.key === "Escape") cut.set(false); return; }
     if (e.key === "ArrowRight" && next) to(next);
     else if (e.key === "ArrowLeft" && prev) to(prev);
     else if (e.key === "Escape") location.hash = `#/${w.id}`;
   };
-  strip.addEventListener("click", () => root.classList.toggle("clean"));
+  const cut = readerCut({ w, ep, imgs, strip, root, where, isAlive: () => alive });
+  root.append(cut.bar);
+  strip.addEventListener("click", (e) => (cut.on ? cut.tap(e) : root.classList.toggle("clean")));
   view.replaceChildren(root);
   // 다 본 화를 다시 열면 처음부터
-  goTo(saved?.ep === ep.id && !done ? { page: saved.page || 0, off: saved.off || 0 } : { page: 0, off: 0 });
+  goTo(at || (saved?.ep === ep.id && !done ? { page: saved.page || 0, off: saved.off || 0 } : { page: 0, off: 0 }));
   lastY = scrollY;
   onScroll();
   addEventListener("scroll", onScroll, { passive: true });

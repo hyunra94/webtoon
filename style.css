@@ -117,7 +117,7 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 /* 뷰어 */
 .reader { background: #fff; min-height: 100dvh; }
 .reader.dark { background: #111; color: #EEEDE6; }
-.strip { max-width: 760px; margin: 0 auto; }
+.strip { max-width: 760px; margin: 0 auto; position: relative; }
 .strip img { display: block; width: 100%; height: auto; }
 .strip img + img.c { margin-top: -1px; }
 .reader.gap .strip img + img:not(.c) { margin-top: 28px; }
@@ -132,6 +132,13 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .reader.clean .rtop { transform: translateY(-100%); }
 .reader.clean .rbot { transform: translateY(100%); }
 .reader.clean .rbar:focus-within { transform: none; }
+.cuts, .cuts > div { position: absolute; pointer-events: none; } .cuts { inset: 0; } .cuts > div { overflow: hidden; }
+.cutbar { display: none; bottom: 0; } .reader.cut .cutbar { display: grid; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); }
+.reader.cut .rbot, .reader.cut .rtop { display: none; } .reader.cut .strip { cursor: crosshair; } .reader.cut .rend { padding-bottom: 210px; }
+.cutbar p { margin: 0; font-size: 13.5px; text-align: center; }
+.cutbar div { display: flex; gap: 6px; max-width: 560px; width: 100%; margin: 0 auto; }
+.cutbar button { flex: 1; border: 1px solid #555; border-radius: 10px; min-height: 42px; }
+.cutbar .seg [aria-pressed=true], .cutbar .save:not(:disabled) { background: #5B74FF; border-color: #5B74FF; color: #fff; }
 .rend { max-width: 760px; margin: 0 auto; padding: 48px 20px 110px; display: grid; gap: 14px; justify-items: center; text-align: center; color: #1F1F1C; }
 .reader.dark .rend { color: #EEEDE6; }
 .rend .primary { background: #2D45C9; border-color: #2D45C9; color: #fff; min-width: 220px; min-height: 48px; }
@@ -184,3 +191,4 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; } .four input { width: 100%; min-width: 0; }
 .cropsave { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .cropsave .hint { flex: 1; margin: 0; }
 .crop .dfoot { gap: 6px; } .crop .dfoot .btn, .crop .dfoot .primary { padding: 9px 11px; }
+.cuts .shade::after { display: none; }
