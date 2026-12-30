@@ -165,8 +165,14 @@ dialog label small, .hint { font-weight: 400; color: var(--muted); font-size: 13
 .pg.tap canvas { height: 150px; }
 .pg .no { position: absolute; z-index: 1; top: 6px; left: 6px; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 12px; background: rgba(0,0,0,.6); color: #fff; font-size: 12.5px; display: grid; place-items: center; }
 .pg button { padding: 0; white-space: nowrap; }
-.stage { position: relative; justify-self: center; touch-action: none; cursor: move; user-select: none; max-width: 100%; line-height: 0; }
-.stage canvas { max-width: 100%; max-height: 50dvh; display: block; }
+.stage { position: relative; justify-self: center; touch-action: none; cursor: crosshair; user-select: none; max-width: 100%; line-height: 0; }
+.stage canvas { max-width: 100%; max-height: 42dvh; display: block; }
+.frame { display: grid; min-width: 0; }
+.frame.zoom { display: block; height: 42dvh; overflow: hidden; border-radius: 8px; background: var(--soft); }
+.frame.zoom .stage { width: 100%; max-width: none; justify-self: start; overflow: hidden; } .frame.zoom.x2 .stage { width: 200%; }
+.frame.zoom .stage canvas { width: 100%; max-width: none; max-height: none; }
+.looks { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; } .looks .btn { padding: 9px 0; }
+.looks .btn[aria-pressed=true] { background: #5B74FF; border-color: #5B74FF; color: #fff; }
 .shade { position: absolute; background: rgba(0,0,0,.62); pointer-events: none; }
 .shade.top, .shade.bottom { left: 0; right: 0; } .shade.left, .shade.right { top: 0; bottom: 0; }
 .shade.top { top: 0; border-bottom: 3px solid #5B74FF; } .shade.bottom { bottom: 0; border-top: 3px solid #5B74FF; }

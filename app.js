@@ -266,14 +266,28 @@ async function cropDialog(items, it, paint) {
   if (!fits(v)) v = px(null);
   const set = (k, n) => (v[k] = Math.max(0, Math.min(Math.round(n) || 0, max(k) - v[other[k]])));
 
-  const canvas = rotated(img, it.rot || 0, 1000, 2400);
+  const canvas = rotated(img, it.rot || 0, 1000, 12000); // 크게 봐도 흐리지 않게
   const shade = {}, input = {}, labels = [];
   for (const [k, cls, name] of [["t", "top", "위"], ["b", "bottom", "아래"], ["l", "left", "왼쪽"], ["r", "right", "오른쪽"]]) {
     shade[k] = el("div", { class: "shade " + cls });
     input[k] = el("input", { type: "number", min: 0, max: max(k), inputmode: "numeric", oninput: () => { set(k, Number(input[k].value)); show(k); } });
     labels.push(el("label", {}, name + " (px)", input[k]));
   }
-  const stage = el("div", { class: "stage" }, canvas, SIDES.map((k) => shade[k]));
+  const stage = el("div", { class: "stage" }, canvas, SIDES.map((k) => shade[k])), frame = el("div", { class: "frame" }, stage);
+  // 전체를 보거나, 한쪽 가장자리만 크게 봐요. 크게 볼 때는 그쪽 선만 움직여요.
+  let mode = "";
+  const tabs = [["", "전체"], ["t", "위"], ["b", "아래"], ["l", "왼쪽"], ["r", "오른쪽"]].map(([k, name]) =>
+    [k, el("button", { type: "button", class: "btn", onclick: () => look(k) }, name)]);
+  const look = (k) => {
+    mode = k;
+    for (const [m, b] of tabs) b.setAttribute("aria-pressed", String(m === k));
+    frame.className = "frame" + (k ? " zoom" + (k === "l" || k === "r" ? " x2" : "") : "");
+    if (!k) return;
+    // 지금 선이 보이는 곳으로
+    const w = stage.offsetWidth, h = stage.offsetHeight;
+    const x = k === "l" ? v.l / W : k === "r" ? 1 - v.r / W : 0.5, y = k === "t" ? v.t / H : k === "b" ? 1 - v.b / H : 0.5;
+    frame.scrollLeft = x * w - frame.clientWidth / 2; frame.scrollTop = y * h - frame.clientHeight / 2;
+  };
   const same = (c) => { const p = px(c); return SIDES.every((k) => p[k] === v[k]); };
   const ratio = () => (SIDES.some((k) => v[k]) ? Object.fromEntries(SIDES.map((k) => [k, v[k] / W])) : null);
   const note = el("span", { class: "hint", role: "status" });
@@ -297,7 +311,7 @@ async function cropDialog(items, it, paint) {
     saveBtn.hidden = saved; loadBtn.hidden = saved || !db.crop;
     note.textContent = saved && db.crop ? "저장한 값이에요. 다음에도 이대로 열려요." : "";
   };
-  // 위아래로 끌면 위·아래 선이, 옆으로 끌면 왼쪽·오른쪽 선이 움직여요. 둘 중에서는 누른 곳에 가까운 선.
+  // 누르면 가까운 선이 그 자리로 와요. 위아래로 끌면 위·아래 선이, 옆으로 끌면 왼쪽·오른쪽 선이 따라와요.
   let drag = null;
   stage.addEventListener("pointerdown", (e) => { if (drag) return; drag = { id: e.pointerId, x: e.clientX, y: e.clientY }; stage.setPointerCapture(e.pointerId); });
   stage.addEventListener("pointermove", (e) => {
@@ -306,13 +320,23 @@ async function cropDialog(items, it, paint) {
     if (!drag.k) {
       if (Math.hypot(dx, dy) < 5) return;
       const x = ((drag.x - q.left) / q.width) * W, y = ((drag.y - q.top) / q.height) * H;
-      drag.k = Math.abs(dy) >= Math.abs(dx) ? (Math.abs(y - v.t) <= Math.abs(H - v.b - y) ? "t" : "b") : (Math.abs(x - v.l) <= Math.abs(W - v.r - x) ? "l" : "r");
+      drag.k = mode || (Math.abs(dy) >= Math.abs(dx) ? (Math.abs(y - v.t) <= Math.abs(H - v.b - y) ? "t" : "b") : (Math.abs(x - v.l) <= Math.abs(W - v.r - x) ? "l" : "r"));
       drag.from = v[drag.k];
     }
     const k = drag.k, by = k === "t" || k === "b" ? (dy / q.height) * H : (dx / q.width) * W;
     set(k, drag.from + (k === "t" || k === "l" ? by : -by)); show();
   });
-  for (const n of ["pointerup", "pointercancel"]) stage.addEventListener(n, (e) => { if (e.pointerId === drag?.id) drag = null; });
+  stage.addEventListener("pointerup", (e) => {
+    if (e.pointerId !== drag?.id) return;
+    if (!drag.k) {
+      const q = stage.getBoundingClientRect(), x = ((drag.x - q.left) / q.width) * W, y = ((drag.y - q.top) / q.height) * H;
+      const at = { t: y, b: H - y, l: x, r: W - x }; // 각 가장자리에서 누른 곳까지
+      const k = mode || SIDES.reduce((a, b) => (Math.abs(at[b] - v[b]) < Math.abs(at[a] - v[a]) ? b : a));
+      set(k, at[k]); show();
+    }
+    drag = null;
+  });
+  stage.addEventListener("pointercancel", (e) => { if (e.pointerId === drag?.id) drag = null; });
   const apply = (list) => {
     const crop = ratio();
     localStorage.setItem(CROP_KEY, JSON.stringify(crop || {}));
@@ -327,15 +351,15 @@ async function cropDialog(items, it, paint) {
   };
   const d = el("dialog", { "aria-label": "가장자리 자르기", class: "crop" }, el("form", { onsubmit: (e) => { e.preventDefault(); apply(items.length > 1 ? items : [it]); } },
     el("h2", {}, "가장자리 자르기"),
-    el("p", { class: "hint" }, "파란 선을 끌거나 숫자를 넣으세요. 어두운 부분이 잘려요."),
-    stage, el("div", { class: "four" }, labels), el("div", { class: "cropsave" }, saveBtn, loadBtn, note),
+    el("p", { class: "hint" }, "자를 곳을 누르거나 선을 끌어요. 어두운 곳이 잘려요."),
+    el("div", { class: "looks" }, tabs.map(([, b]) => b)), frame, el("div", { class: "four" }, labels), el("div", { class: "cropsave" }, saveBtn, loadBtn, note),
     el("div", { class: "dfoot" },
       el("button", { type: "button", class: "ghost sp", onclick: () => { v = px(null); show(); } }, "안 자르기"),
       el("button", { type: "button", class: "btn", onclick: () => d.close() }, "취소"),
       items.length > 1 ? el("button", { type: "button", class: "btn", onclick: () => apply([it]) }, "이 그림만") : null,
       el("button", { class: "primary" }, items.length > 1 ? "모두 적용" : "적용"))));
   d.addEventListener("close", () => d.remove());
-  document.body.append(d); show(); d.showModal();
+  document.body.append(d); show(); d.showModal(); look("");
 }
 // 가로로 누운 그림을 한꺼번에: 오른쪽으로 → 왼쪽으로 → 원래대로
 function standAll(getItems, paint) {
